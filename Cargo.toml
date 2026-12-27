@@ -2,6 +2,7 @@
 name = "hark"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.91"
 license = "GPL-3.0-or-later"
 description = "Local dictation tuned for TinyASR. Today: the read-aloud test."
 

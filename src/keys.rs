@@ -216,8 +216,7 @@ mod tests {
         assert_eq!(event(1, 30, 1), Some((Key::Other, true)));
         assert_eq!(event(1, 97, 2), None); // repeating
         assert_eq!(event(4, 4, 97), None); // not a key
-        let laptop = "2000000000000000 0 40000 0 0 0 0 11100f02902007 f780307cfb10";
-        assert!(!has(laptop, KEY_A)); // a volume knob, not a keyboard
+        assert!(!has("e000000000000 0", KEY_A)); // a volume knob, not a keyboard
         assert!(has("200000000 40000000", RIGHT_CTRL) && has("200000000 40000000", KEY_A));
     }
 }

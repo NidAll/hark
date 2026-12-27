@@ -31,7 +31,7 @@ full pass, `src/audio.rs` the microphone. The read-aloud test: `src/compare.rs`,
 - One language per dictation. The packs: `en-ru-uk`, `fr-de`, `ar`. French and Arabic know no English.
 - espeak voices give an empty text in every pack, so they cannot test anything. Utter's voices work for English and French.
 - To test recording without a person: `pactl load-module module-null-sink`, `paplay` into it, `--mic <name>.monitor`.
-  The machine's "Loopback" source only gives silence.
+  An ALSA "Loopback" source only gives silence.
 - `recordings/` is a person's voice: never commit, copy or upload it. Do not commit `runtime/`.
 - When the sound ends in mid-sentence the text ends in "..."; the service drops that.
 - Never log, store or print which key was pressed or what was dictated. `keys::parse` is the only place that sees key codes.

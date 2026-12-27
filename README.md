@@ -14,19 +14,41 @@ box.
 
 You can add Shift or Alt until the first words appear. Before that, any other key cancels, so shortcuts with Right Ctrl
 still work. After that, it ends the dictation and the text is written; only Escape throws it away. Without an active
-text box the text goes to the clipboard and a notice says so. Hark never writes in a password box.
+text box the text goes to the clipboard and a notice says so. Hark never writes in a box marked as a password.
+
+## Supported systems
+
+Hark runs on **Linux with a Wayland desktop** that lets a program be its input method (`zwp_input_method_v2`). The desktop
+decides, not the distribution.
+
+| System | Hark |
+| --- | --- |
+| Linux with niri | Works; tested on 26.04 |
+| Linux with Sway, Hyprland, COSMIC, river, labwc, MangoWM, Jay, Treeland or Phosh | Should work, not tested: they have what Hark needs |
+| Linux with GNOME, KDE Plasma, Cinnamon or Weston | Does not work: they don't offer `zwp_input_method_v2` |
+| Linux with an X11 desktop | Does not work |
+| Windows, macOS, BSD | Does not work |
+
+- **Distribution:** any 64-bit one with glibc, such as Arch, Debian, Ubuntu, Fedora or openSUSE. Not Alpine, which uses
+  musl. Tested on an Arch-based one.
+- **Processor:** x86-64 is tested. 64-bit ARM should work, not tested. No graphics card is needed.
+
+Desktop support as listed by [Wayland Explorer](https://wayland.app/protocols/input-method-unstable-v2) in December 2026.
 
 ## Install
 
-Needs Rust, Git, Python 3, PipeWire (`pactl`, `parec`), `wl-copy`, `notify-send`, a Wayland desktop that accepts input
-methods (`zwp_input_method_v2`; tested on niri) and a user in the `input` group, to read the key. Only one input method can
-run, so not together with Fcitx or IBus.
+Needs Rust 1.91 or newer, Git, Python 3, PipeWire (`pactl`, `parec`), `wl-copy`, `notify-send`, and a user in the `input`
+group, to read the key. Only one input method can run, so not together with Fcitx or IBus.
 
 ```bash
+git clone https://github.com/NidAll/hark ~/AI/hark && cd ~/AI/hark
 ./setup.py                                                # TinyASR's code and the three packs, about 95 MB to download
 cargo build --release
 systemctl --user enable --now ~/AI/hark/hark.service      # start now and at login; edit the path in it if yours differs
 ```
+
+The service starts with `graphical-session.target`. If your desktop doesn't start that (Sway and Hyprland may not), or you
+don't use systemd, let the desktop run `target/release/hark run` at startup instead.
 
 `systemctl --user stop hark` pauses it, `disable --now` removes it from login, `journalctl --user -u hark` shows problems.
 It uses your default microphone, or the first real one when the default is not a microphone.
