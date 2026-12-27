@@ -1,0 +1,15 @@
+# Read aloud by `hark read en`. One sentence per line; replace them with things you really say.
+# Say what is in (brackets) too: it should not appear in the text.
+# Write numbers as words, or avoid them: "3" and "three" count as different.
+Hey, I just pushed the new version, can you take a look when you have a minute?
+The ComfyUI workflow fails on the second node because the mask has the wrong size.
+Let's move the meeting to Thursday afternoon, I still need to finish the landing page.
+Please don't change the colors, only fix the spacing between the title and the button.
+I tried the model on Hugging Face, and honestly the small one is good enough for what we need.
+On niri the window opens on the wrong monitor, but only after the laptop wakes from sleep.
+Can you write a short email to the client saying the design is ready and the invoice will follow?
+Deploy the site to Cloudflare, then check that the redirect still works on mobile.
+In Morrowless Keep the fire spell feels too slow, so make it faster but a little weaker.
+Wait, that's not what I meant, go back to the previous version and start from there.
+Ask Claude Code to run the Playwright tests before we merge the branch.
+I was thinking, (um,) maybe we should record the voice first and then, (you know,) cut the video around it.

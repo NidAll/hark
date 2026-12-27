@@ -1,0 +1,17 @@
+# Hark's dictation service. Install it with:
+#   systemctl --user enable --now ~/AI/hark/hark.service
+[Unit]
+Description=Hark dictation (hold Right Ctrl and speak)
+PartOf=graphical-session.target
+After=graphical-session.target
+Requisite=graphical-session.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+ExecStart=%h/AI/hark/target/release/hark run
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

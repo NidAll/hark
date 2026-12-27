@@ -1,0 +1,16 @@
+# Names and terms TinyASR should expect, one per line, 64 at most.
+ComfyUI
+niri
+Hugging Face
+Cloudflare
+Morrowless Keep
+Claude Code
+Playwright
+TinyASR
+Wayland
+PipeWire
+Colab
+GitHub
+Ideogram
+Voxtype
+Parakeet

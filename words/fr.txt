@@ -1,0 +1,9 @@
+# Noms et termes à reconnaître, un par ligne, 64 au plus.
+ComfyUI
+Cloudflare
+GitHub
+pull request
+workflow
+Hugging Face
+Claude Code
+Wayland

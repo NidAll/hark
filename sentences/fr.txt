@@ -1,0 +1,13 @@
+# Lues à voix haute par `hark read fr`. Une phrase par ligne ; remplacez-les par ce que vous dites vraiment.
+Salut, je viens d'envoyer la nouvelle version, tu peux y jeter un œil quand tu as une minute ?
+La page d'accueil est prête, il ne reste plus que les photos et le formulaire de contact.
+On peut décaler la réunion à jeudi après-midi, je n'ai pas encore terminé la maquette.
+Ne change pas les couleurs, corrige seulement l'espace entre le titre et le bouton.
+Le client préfère la première proposition, mais il voudrait un logo un peu plus grand.
+J'ai mis le site en ligne sur Cloudflare, et tout fonctionne sauf la redirection.
+Est-ce que tu peux relire ce texte et me dire s'il y a des fautes ?
+Le workflow ComfyUI plante dès que l'image dépasse la taille prévue.
+Franchement, je pense qu'on devrait garder l'ancienne version et améliorer les détails.
+Envoie-lui un message pour dire que la facture partira demain matin.
+J'ai ouvert une pull request sur GitHub, il faut juste relancer les tests.
+Attends, ce n'est pas ce que je voulais dire, reviens à la version précédente.
