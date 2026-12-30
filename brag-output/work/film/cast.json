@@ -1,0 +1,6 @@
+{"dur":24.5,"segs":[
+ {"lang":"en","take":"en_w5","press":0.5,"voice":0.56,"release":4.5,"cut":[[1.44,2.2,0.42]]},
+ {"lang":"fr","take":"fr3_2","tempo":0.92,"press":5.5,"voice":5.52,"release":7.5},
+ {"lang":"ar","take":"ar2_1","press":8.5,"voice":8.56,"release":11.0},
+ {"lang":"en","take":"loc5_3","press":12.5,"voice":12.5,"release":16.5}],
+ "beats":{"pw":17.25,"lift":18.75,"logo":20.5}}

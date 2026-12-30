@@ -1,0 +1,1 @@
+Hark is local dictation for Linux: hold Right Ctrl, talk, and the words land where your cursor is. English, French or Arabic, about 40 MB per language, no graphics card, and nothing leaves your computer. Every word on the ribbon was typed by Hark from the voices you hear: github.com/NidAll/hark

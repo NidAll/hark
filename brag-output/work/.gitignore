@@ -1,0 +1,7 @@
+# made by the scripts
+film/voice.wav
+film/tex/
+film/out/
+film/*.png
+music/*.wav
+__pycache__/
