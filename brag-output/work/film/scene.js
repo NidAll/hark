@@ -170,6 +170,8 @@ class Film {
       [r(3) - .15, -3.3, 2.1, 12.4, 369, 7, 32], [B.pw - .12, 3.5, 2.75, 12.6, 354, 5, 32], [B.lift - .05, 3.8, 2.95, 11.9, 359, 5, 32],
     ]);
     this.D2 = D2;
+    this.arX = keys([[8.7, -4.1], [9.7, -3.9], [10.9, -1.2]]);
+    this.enX = keys([[1.25, -1.7], [2.3, -2.9], [2.9, -2.9], [4.12, 0]]); // keeps the speaking mouth in the frame
   }
   scene(t, i, N, q) {
     const s = this.seg, B = this.B, D2 = this.D2, R = this.R, nS = this.strip(t), S = this.tip.S, lift = B.lift, end = t - lift;
@@ -268,9 +270,9 @@ class Film {
     const o = [], s = this.seg, fr = (k, n, m) => { const e = clamp(this.env(t, k) * m) * (n - 1), i = Math.min(n - 2, Math.floor(e)); return [i, i + 1, e - i]; };
     const put = (name, n, k, x, y, z, size, face, t0, t1, follow, a0, o2 = {}) => { if (t < t0 - .1 || t > t1 + .1) return; const vis = ss(t0, t0 + .35, t) * (1 - ss(t1 - .35, t1, t)) * (o2.v || 1); const X = x + (at[0] - a0) * follow; o.push({ tex: this.tex[name], m: M.chain(M.t(X, y, z), M.ry(face < 0 ? Math.PI : 0), M.s(size, size, size * (o2.dz || .16))), fr: n > 1 ? fr(k, n, 1.08) : [0, 0, 0], vis, lift: .16, bias: -.2, ...o2 }); };
     const g = i => this.jAt(s[i].s0), b = g(1), c = g(2), d = g(3);
-    put('en', 7, 0, 13.4 - 1.7 * (1 - ss(1.3, 2.4, t)), 3.15, -8.2, 10.4, 1, -9, s[1].press + .40, .50, 4.4);
+    put('en', 7, 0, 13.4 + this.enX(t)[0], 3.15, -8.2, 10.4, 1, -9, s[1].press + .40, .50, 4.4);
     put('fr', 7, 1, b[0] + 5.0, 3.15, b[2] - 8.2, 10.4, 1, s[1].press + .10, s[2].press - .38, .40, b[0]);
-    put('ar', 7, 2, c[0] + 5.6, 3.25, c[2] + 8.2, 10.6, -1, s[2].press + .02, s[2].release + .72, .30, c[0]);
+    put('ar', 7, 2, c[0] + 5.6 + this.arX(t)[0], 3.25, c[2] + 8.2, 10.6, -1, s[2].press + .02, s[2].release + .72, .30, c[0]);
     put('ear', 1, 3, d[0] + 4.6, 3.75, d[2] - 6.4, 8.8, 1, s[3].press + .1, this.B.pw - .3, .62, d[0], { glow: 7 * ss(s[3].press + .22, s[3].press + .8, t), lift: .02, dz: .095, grid: 220 });
     return o;
   }
