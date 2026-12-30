@@ -49,16 +49,20 @@ const WORLD = `
 uniform vec4 uW[6];      // colour, brightness of each world
 uniform vec4 uWave[6];   // centre xz, radius, softness: world k covers what its wave has reached
 uniform int uNW;
-vec4 world(vec3 p, out float crest) {
+const float HZ = 24.;   // the wave's distance at the horizon; past it the wave climbs the sky
+vec4 worldAt(vec3 p, float sky, out float crest) {
   vec4 w = uW[0]; crest = 0.;
   for (int k = 1; k < uNW; k++) {
-    float d = length(vec3(p.x - uWave[k].x, p.y * .8, p.z - uWave[k].y)), r = uWave[k].z;
-    float wob = (sin(atan(p.z - uWave[k].y, p.x - uWave[k].x) * 9.) * .012 * min(r, 14.) + sin(d * 1.3) * .05) * exp(-max(p.y, 0.) * .5), sf = uWave[k].w * (1. + max(p.y - 1., 0.) * .35);
+    vec3 q = vec3(p.x - uWave[k].x, p.y * .8, p.z - uWave[k].y); float r = uWave[k].z, az = sin(atan(q.z, q.x) * 9.), d, wob, sf;
+    if (sky < 0.) { float l = length(q); d = HZ * (1. - exp(-l / HZ)); wob = (az * .012 * min(r, 14.) + sin(d * 1.3) * .05) * exp(-max(p.y, 0.) * .5); sf = uWave[k].w * (1. + max(p.y - 1., 0.) * .35); }
+    else { d = HZ + 75. * sky; wob = az * smoothstep(0., .08, sky); sf = uWave[k].w * (1. + 12. * smoothstep(0., .1, sky)); }
     float m = smoothstep(sf, -sf, d - r + wob);
     w = mix(w, uW[k], m); crest = max(crest * (1. - m), exp(-pow((d - r + wob) / (sf * 2.2 + .02), 2.)) * step(.01, r));
   }
   return w;
-}`;
+}
+vec4 world(vec3 p, out float crest) { return worldAt(p, -1., crest); }
+`;
 const LIGHT = `
 uniform sampler2DShadow uShK, uShS; uniform mat4 uMK, uMS; uniform vec3 uK, uS, uCam; uniform float uKey, uSky, uFill;
 uniform vec4 uPt; uniform vec3 uPtC; uniform float uFog; uniform vec3 uFocus;
@@ -112,7 +116,7 @@ const PROGS = {
   meshD: [COMMON + VMESH, FDEPTH],
   ground: [COMMON + `uniform mat4 uVP; uniform vec3 uFocus; out vec3 vP; void main() { vec2 q = vec2(gl_VertexID & 1, gl_VertexID >> 1) * 2. - 1.; vP = vec3(uFocus.x + q.x * 120., 0., uFocus.z + q.y * 120.); gl_Position = uVP * vec4(vP, 1.); }`,
   COMMON + WORLD + LIGHT + BG + `in vec3 vP; uniform sampler2D uDecal; uniform vec4 uDecR; uniform float uDecA; uniform vec2 uDecP; out vec4 o;
-    void main() { float cr; vec3 e = vP - uCam; float far = length(e); vec4 w = world(far > 45. ? uCam + e * (45. / far) : vP, cr); vec3 n = vec3(0, 1, 0);
+    void main() { float cr; vec4 w = world(vP, cr); vec3 n = vec3(0, 1, 0);
       float f = fibre(vP.xz * .6) * .5 + (noise(vP.xz * 1.7) - .5) * .25;
       n = normalize(n + vec3(f, 0., noise(vP.zx * 23.) - .5) * .05);
       vec3 q = vP + vec3(0, .012, 0); float lit = max(dot(n, uK), 0.) * uKey * shK(q) + max(dot(n, uS), 0.) * uSky * shS(q);
@@ -125,7 +129,7 @@ const PROGS = {
       vec3 dir = normalize(vP - uCam); float dist = length(vP.xz - uFocus.xz);
       o = vec4(mix(c, backdrop(w, dir), smoothstep(uFog * .4, uFog, dist)), 1.); }`],
   back: [VFULL, COMMON + WORLD + BG + `in vec2 vQ; uniform vec3 uCam, uX, uY, uZ; uniform vec2 uTan; uniform float uFar; out vec4 o;
-    void main() { vec2 q = vQ * 2. - 1.; vec3 d = normalize(uX * q.x * uTan.x + uY * q.y * uTan.y - uZ); float cr; vec4 w = world(uCam + d * uFar, cr); o = vec4(backdrop(w, d) + cr * .22 * mix(w.rgb, vec3(1.), .55), 1.); }`],
+    void main() { vec2 q = vQ * 2. - 1.; vec3 d = normalize(uX * q.x * uTan.x + uY * q.y * uTan.y - uZ); float cr; vec4 w = worldAt(uCam + d * uFar, max(d.y, 0.), cr); o = vec4(backdrop(w, d) + cr * .22 * mix(w.rgb, vec3(1.), .55), 1.); }`],
   relief: [COMMON + `uniform mat4 uModel, uVP; uniform sampler2DArray uRel; uniform vec3 uFr; uniform float uDepth; uniform int uG; out vec3 vP; out vec2 vU; out mat3 vB;
     void main() { int q = gl_VertexID / 6, k = gl_VertexID % 6; ivec2 c = ivec2(q % uG, q / uG) + ivec2((k == 1 || k == 2 || k == 4) ? 1 : 0, (k == 2 || k == 4 || k == 5) ? 1 : 0);
       vec2 u = vec2(c) / float(uG); vU = vec2(u.x, 1. - u.y);
