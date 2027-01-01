@@ -1,0 +1,101 @@
+/// The key you hold to talk. niri 26.04 cannot tell when a key is released, so the keyboards are read directly.
+/// Which other key was pressed is dropped right where it is read: the rest of Hark only learns that one was.
+namespace hark.keys
+
+const KEY_A: u64 = 30
+const RIGHT_CTRL: u64 = 97
+/// Shorter than this is a tap, not a dictation.
+const SHORTEST_NS: u64 = 300_000_000
+/// The kernel's record of one event: time (16 bytes), type, code, value.
+pub const EVENT: u64 = 24
+
+@derive(Copy, Eq, Show)
+pub enum Key { Talk, Shift, Alt, Escape, Other }
+
+@derive(Copy, Eq, Show)
+pub struct Press {
+    pub key: Key
+    pub down: bool
+    /// When (ns, `std.sys.Clock.now`).
+    pub at: u64
+}
+
+@derive(Eq, Show)
+pub enum Action {
+    Start { lang: str }
+    Language { lang: str }
+    Stop
+    /// Not a dictation: a tap, or a shortcut with Right Ctrl.
+    Cancel
+    /// Escape: throw away what was said.
+    Discard
+    /// Some other key was typed.
+    Typed
+}
+
+/// Right Ctrl talks in English; with Shift in French, with Alt in Arabic, before or while holding it. Any other key
+/// means Right Ctrl was part of a shortcut, unless something was said already (`service.blood` decides that).
+pub struct Hotkey {
+    priv since: Option<u64> = .None
+    priv shift: bool = false
+    priv alt: bool = false
+}
+
+pub fn Hotkey.new() -> Hotkey { Hotkey {} }
+
+pub fn Hotkey.press(mut h: Hotkey, p: Press) -> Option<Action> {
+    match p.key {
+        .Talk if p.down => {
+            h.since = .Some(p.at)
+            .Some(.Start(h.language()))
+        }
+        .Talk => {
+            let .Some(since) = std.mem.take(mut h.since) else { return .None }
+            .Some(if p.at - since >= SHORTEST_NS { .Stop } else { .Cancel })
+        }
+        .Shift | .Alt => {
+            if p.key is .Shift { h.shift = p.down } else { h.alt = p.down }
+            if p.down && h.since.is_some() { .Some(.Language(h.language())) } else { .None }
+        }
+        .Escape | .Other if p.down => {
+            let held = std.mem.take(mut h.since).is_some()
+            .Some(if !held { .Typed } else if p.key is .Escape { .Discard } else { .Cancel })
+        }
+        _ => .None
+    }
+}
+
+priv fn Hotkey.language(h: Hotkey) -> str { if h.alt { "ar" } else if h.shift { "fr" } else { "en" } }
+
+/// Reads one kernel event; `.None` when no key went down or up.
+pub fn parse(event: [u8]) -> Option<(Key, bool)> {
+    let value = std.bytes.load_u32_le(event, 20).to_i32()
+    let key: Key = match std.bytes.load_u16_le(event, 18) {
+        97 => .Talk
+        42 | 54 => .Shift
+        56 | 100 => .Alt
+        1 => .Escape
+        _ => .Other
+    }
+    // type 1: a key. Value 0: up, 1: down, 2: still held.
+    if std.bytes.load_u16_le(event, 16) == 1 && value < 2 { .Some((key, value == 1)) } else { .None }
+}
+
+/// Whether `/dev/input/<name>` is a keyboard someone can dictate with.
+pub fn is_keyboard(name: str) -> bool needs { std.sys.Fs } {
+    if !name.starts_with("event") { return false }
+    let keys = std.sys.Fs.read_text("/sys/class/input/$name/device/capabilities/key") ?? ""
+    has(keys, KEY_A) && has(keys, RIGHT_CTRL)
+}
+
+/// The kernel lists a device's keys as 64-bit words in hexadecimal, the highest first.
+fn has(keys: str, key: u64) -> bool {
+    let words = keys.split_whitespace()
+    if key / 64 >= words.len() { return false }
+    let word: u64 = 0
+    for digit in std.bytes.of_str(words[words.len() - 1 - key / 64]) {
+        let .Some(value) = std.enc.hex_nibble(digit) else { return false }
+        word = (word << 4) | value.to_u64()
+    }
+    (word >> (key % 64)) & 1 == 1
+}

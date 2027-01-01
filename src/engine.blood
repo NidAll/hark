@@ -1,0 +1,114 @@
+/// TinyASR, through the C functions of `engine/src/lib.rs`.
+namespace hark.engine
+
+pub const SAMPLE_RATE: u64 = 16_000
+/// The search width TinyASR uses when nobody chooses one.
+pub const DEFAULT_BEAM: u64 = 4
+
+@repr(transparent) @derive(Copy)
+pub struct ModelsPtr { priv raw: u64 }
+
+@repr(transparent) @derive(Copy)
+pub struct PassPtr { priv raw: u64 }
+
+pub shareable extern service Engine {
+    fn load(pack: [u8], vad: [u8], threads: u32, mut err: [u8], mut len: u64) -> Option<ModelsPtr> = "hark_load"
+    fn unload(m: ModelsPtr) = "hark_unload"
+    fn pass_new(
+        m: ModelsPtr, live: bool, lang: [u8], words: [u8], beam: u32, mut err: [u8], mut len: u64,
+    ) -> Option<PassPtr> = "hark_pass_new"
+    fn pass_free(p: PassPtr) = "hark_pass_free"
+    fn pass_push(p: PassPtr, pcm: [f32], end: bool) -> std.ffi.CSize = "hark_pass_push"
+    fn pass_said(p: PassPtr, mut to: [u8]) -> std.ffi.CSize = "hark_pass_said"
+}
+
+/// A word and when it was said (s from the start of the sound). `joined`: written without a space before it.
+@derive(Eq, Show)
+pub struct Word {
+    pub text: str
+    pub start: f32
+    pub end: f32
+    pub joined: bool = false
+}
+
+/// A language pack in memory.
+pub linear struct Models { priv ptr: ModelsPtr }
+
+pub fn Models.load(pack: str, vad: str, threads: u64) -> Models needs { Engine } fails { hark.Problem } {
+    let err: Vec<u8> = Vec.filled(512, 0)
+    let len: u64 = 0
+    let .Some(ptr) = Engine.load(pack, vad, threads.to_u32(), mut err, mut len) else { fail reason(err, len) }
+    Models { ptr }
+}
+
+pub fn Models.free(move m: Models) needs { Engine } {
+    let Models { ptr } = move m
+    Engine.unload(ptr)
+}
+
+/// One recognition of one dictation. It keeps its language pack in memory by itself.
+pub linear struct Pass {
+    priv ptr: PassPtr
+    priv said: Vec<u8>
+}
+
+/// Something a pass says, in order.
+pub enum Said {
+    /// Final words, after all earlier ones.
+    Sure { words: Vec<Word> }
+    /// Live passes only: the words not final yet, in place of the last ones.
+    Open { words: Vec<Word> }
+}
+
+/// `live`: the streaming session, for the preview; else the full-context pass.
+pub fn Pass.new(
+    m: Models, live: bool, lang: str, words: Vec<str>, beam: u64,
+) -> Pass needs { Engine } fails { hark.Problem } {
+    let err: Vec<u8> = Vec.filled(512, 0)
+    let len: u64 = 0
+    let phrases = std.text.join(words, "\n")
+    let made = Engine.pass_new(m.ptr, live, lang, phrases, beam.to_u32(), mut err, mut len)
+    let .Some(ptr) = made else { fail reason(err, len) }
+    Pass { ptr, said: [] }
+}
+
+pub fn Pass.free(move p: Pass) needs { Engine } {
+    let Pass { ptr, said: _ } = move p
+    Engine.pass_free(ptr)
+}
+
+/// Hears more sound; `end`: there is no more after it.
+pub fn Pass.hear(mut p: Pass, pcm: [f32], end: bool = false) -> Vec<Said> needs { Engine } {
+    let size = Engine.pass_push(p.ptr, pcm, end).to_u64()
+    if size > p.said.len() { p.said = Vec.filled(size, 0) }
+    if size > 0 { let _ = Engine.pass_said(p.ptr, mut p.said) }
+    decode(p.said.view_of()[..size])
+}
+
+priv fn reason(err: Vec<u8>, len: u64) -> hark.Problem {
+    hark.Problem { why: std.text.from_utf8_lossy(err.view_of()[..len]) }
+}
+
+/// Reads what `put` in `engine/src/lib.rs` writes.
+pub fn decode(bytes: [u8]) -> Vec<Said> {
+    let said: Vec<Said> = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        let open = bytes[at] == 1
+        let count = std.bytes.load_u32_le(bytes, at + 1)
+        at += 5
+        let words: Vec<Word> = []
+        for _ in 0..count.to_u64() {
+            let size = std.bytes.load_u32_le(bytes, at + 9).to_u64()
+            words.push(Word {
+                text: std.text.from_utf8_lossy(bytes[at + 13..at + 13 + size])
+                start: std.f32.from_bits(std.bytes.load_u32_le(bytes, at))
+                end: std.f32.from_bits(std.bytes.load_u32_le(bytes, at + 4))
+                joined: bytes[at + 8] == 1
+            })
+            at += 13 + size
+        }
+        said.push(if open { .Open(move words) } else { .Sure(move words) })
+    }
+    said
+}

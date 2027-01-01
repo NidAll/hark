@@ -1,0 +1,330 @@
+/// Hark's commands: the dictation service, and the read-aloud test that says how well TinyASR writes what you say.
+namespace hark
+
+const HELP: str = """
+hark run                 dictate anywhere: hold Right Ctrl and speak (with Shift: French, with Alt: Arabic)
+hark read <en|fr|ar>     read the sentences aloud; shows what was heard after each one
+hark say <en|fr|ar>      say anything, as often as you like; nothing is saved
+hark score [en] [fr] [ar]  score the saved recordings, with and without your word list
+
+  --mic <name>     record from this source (names: pactl list short sources)
+  --again          read: record every sentence again
+  --threads <n>    processor threads (default 4)
+  --beam <n>       search width (default 4; 1 is faster but ignores your word list)
+"""
+
+struct Args {
+    command: str = ""
+    langs: Vec<str> = []
+    mic: Option<str> = .None
+    again: bool = false
+    keyboard: Option<str> = .None
+    settings: hark.dictation.Settings = hark.dictation.Settings {}
+}
+
+fn parse(args: Vec<str>) -> Args fails { Problem } {
+    let a = Args {}
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        match arg {
+            "--again" => { a.again = true }
+            "--mic" | "--keyboard" | "--threads" | "--beam" => {
+                let value = args.get_cloned(i) ?? fail Problem { why: "$arg needs a value" }
+                i += 1
+                match arg {
+                    "--mic" => { a.mic = .Some(value) }
+                    "--keyboard" => { a.keyboard = .Some(value) } // for tests
+                    "--threads" => { a.settings.threads = number(value)? }
+                    _ => { a.settings.beam = number(value)? }
+                }
+            }
+            "run" | "read" | "say" | "score" if a.command.is_empty() => { a.command = arg }
+            _ => {
+                if !hark.dictation.LANGS.to_vec().contains(arg) {
+                    fail Problem { why: "I don't know \"$arg\".\n\n${HELP.trim_end()}" }
+                }
+                a.langs.push(arg)
+            }
+        }
+    }
+    let fits = match a.command {
+        "score" => true
+        "read" | "say" => a.langs.len() == 1
+        "run" => a.langs.is_empty()
+        _ => false
+    }
+    if !fits { fail Problem { why: HELP.trim_end() } }
+    if a.command == "score" && a.langs.is_empty() { a.langs = hark.dictation.LANGS.to_vec() }
+    a
+}
+
+priv fn number(text: str) -> u64 fails { Problem } {
+    let n = std.num.parse_u64(text) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+    if n < 1 || n > 16 { fail Problem { why: "$text is not between 1 and 16" } }
+    n
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, hark.engine.Engine, hark.input.Inotify, hark.take.Malloc } {
+        try {
+            let a = parse(std.os.args())?
+            let root = root()?
+            match a.command {
+                "run" => {
+                    let why = hark.service.run(move root, a.mic, a.keyboard, a.settings)?
+                    fail Problem { why }
+                }
+                "read" => read(root, a)?
+                "say" => say(root, a)?
+                _ => score(root, a)?
+            }
+            0
+        } catch {
+            Problem { why } => {
+                std.sys.Stdio.eprintln(why)
+                1
+            }
+        }
+    }
+}
+
+/// The checkout: `build/hark` lies in it.
+priv fn root() -> str needs { std.os.Libc } fails { Problem } {
+    try {
+        std.path.parent(std.path.parent(std.os.self_path()?)?)?
+    } catch {
+        std.os.Errno { .. } => fail Problem { why: "I can't tell where Hark is." }
+        NotFound => fail Problem { why: "I can't tell where Hark is." }
+    }
+}
+
+/// Nobody is left to read it when this fails.
+priv fn print(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(text) catch { std.sys.IoError { .. } => {} }
+}
+
+/// The answer, or nothing when there is nobody to ask.
+priv fn ask(keyboard: std.sync.Mutex<std.io.StdinLineReader>, prompt: str) -> Option<str> needs { std.sys.Stdio } {
+    print(prompt)
+    let line = keyboard.with { mut k => k.next_line() catch { _ => .None } }
+    line.map { move l => l.trim().lower() }
+}
+
+priv fn hang_up(move keyboard: std.sync.Mutex<std.io.StdinLineReader>) { let _ = std.sync.Mutex.into_inner(move keyboard) }
+
+struct Spoken {
+    pcm: Vec<f32>
+    words: Vec<hark.engine.Word>
+    /// From your Enter to the finished text (ms).
+    delay: f64
+}
+
+/// Records until Enter. The model works while you speak, so only the end is left to do afterwards.
+priv fn take(
+    move full: hark.dictation.Full, mic: hark.audio.Mic, keyboard: std.sync.Mutex<std.io.StdinLineReader>,
+) -> Spoken needs { std.sys.Host, std.tasks.Tasks, hark.engine.Engine } fails { Problem } {
+    let recorder = hark.audio.start(mic) catch {
+        Problem { why } => {
+            hark.dictation.Full.drop(move full)
+            fail Problem { why }
+        }
+    }
+    let pid = recorder.pid()
+    let started: std.sync.Channel<()> = std.sync.Channel.new(1)
+    let pcm: Vec<f32> = []
+    let released: Option<u64> = scope {
+        let person = fork {
+            // a Bluetooth headset needs a moment to switch its microphone on
+            let sound = started.recv_timeout(5_000_000_000) is .Ok(_)
+            if sound { let _ = ask(keyboard, "  Speak now, then press Enter. ") }
+            let released = std.sys.Clock.now()
+            std.sys.Process.kill(pid.to_u64(), std.sys.SIGKILL) catch { std.os.Errno { .. } => {} }
+            if sound { Option<u64>.Some(released) } else { Option<u64>.None }
+        }
+        let bytes = std.bytes.Bytes.new()
+        while true {
+            let got = recorder.read_some(mut bytes) catch { std.sys.IoError { .. } => 0 }
+            if got > 0 && bytes.len() < hark.audio.CHUNK * 2 { continue }
+            let chunk = hark.audio.samples(bytes)
+            bytes.clear()
+            if !chunk.is_empty() {
+                let _ = started.try_send(())
+                full.push(chunk)
+                pcm.append_move(move chunk)
+            }
+            if got == 0 { break }
+        }
+        started.close()
+        std.tasks.Task.join_ok(move person)
+    }
+    std.sync.Channel.release(move started)
+    std.sys.ReadPipeChild.abort(move recorder)
+    let words = hark.dictation.Full.finish(move full)
+    let .Some(released) = released else {
+        fail Problem {
+            why: "No sound came from ${mic.title}. Choose another with --mic (names: pactl list short sources)."
+        }
+    }
+    Spoken { pcm, words, delay: hark.dictation.since(released) * 1000.0 }
+}
+
+priv fn is_too_quiet(pcm: [f32], mic: hark.audio.Mic) -> bool needs { std.sys.Stdio } {
+    for x in pcm {
+        if x >= 0.01 || x <= -0.01 { return false }
+    }
+    print("  That was almost silent. Is \"${mic.title}\" the right microphone? Choose another with --mic.\n\n")
+    true
+}
+
+/// The final text: the full pass, filled from the live one.
+priv fn heard(
+    move words: Vec<hark.engine.Word>, models: hark.engine.Models, lang: str, list: Vec<str>,
+    settings: hark.dictation.Settings, pcm: [f32],
+) -> str needs { hark.engine.Engine } fails { Problem } {
+    let live = hark.dictation.Live.hear(hark.dictation.Live.new(models, lang, list, settings)?, pcm)
+    hark.dictation.text(hark.dictation.fill(move words, live))
+}
+
+priv fn fixed(x: f64, decimals: u64) -> str { std.text.fmt_f64_fixed(x, decimals) }
+
+priv fn read(root: str, a: Args) needs { std.sys.Host, std.tasks.Tasks, hark.engine.Engine } fails { Problem } {
+    let lang = a.langs[0].clone()
+    let mic = hark.audio.microphone(a.mic)?
+    let sentences = hark.dictation.lines("$root/sentences/$lang.txt")?
+    let words = hark.dictation.words(root, lang)?
+    let folder = "$root/recordings/$lang"
+    std.sys.Fs.make_dir_all(folder) catch { e => fail Problem.of_io(e) }
+    let models = hark.dictation.load(root, lang, a.settings)?
+    defer hark.engine.Models.free(move models)
+    print("Microphone: ${mic.title}\nSpeak as you normally would. Recordings stay in $folder\n\n")
+
+    let keyboard = std.sync.Mutex.new(std.io.StdinLineReader.new(std.io.Options {}))
+    defer hang_up(move keyboard)
+    let i: u64 = 0
+    let last: Option<u64> = .None
+    while i < sentences.len() {
+        let sentence = sentences[i].clone()
+        let name = if i < 9 { "$folder/0${i + 1}" } else { "$folder/${i + 1}" }
+        let wav = std.sys.Fs.exists("$name.wav") catch { std.sys.IoError { .. } => false }
+        let saved = wav && (read_text("$name.txt") catch { Problem { .. } => "" }) == sentence
+        if saved && !a.again && last != .Some(i) {
+            i += 1
+            continue
+        }
+        print("${i + 1} of ${sentences.len()}\n\n${hark.screen.show(sentence)}\n\n")
+        let redo: str = if i > 0 { ", b = go back one" } else { "" }
+        let answer = ask(keyboard, "  Enter = start, s = skip$redo, q = quit: ") ?? return
+        match answer {
+            "" => {}
+            "s" => {
+                i += 1
+                continue
+            }
+            "b" if i > 0 => {
+                i -= 1
+                last = .Some(i)
+                continue
+            }
+            "q" => return
+            _ => continue
+        }
+        let full = hark.dictation.Full.new(models, lang, words, a.settings)?
+        let Spoken { pcm, words: said, delay } = take(move full, mic, keyboard)?
+        if is_too_quiet(pcm, mic) { continue }
+        hark.audio.save("$name.wav", pcm)?
+        std.sys.write_text("$name.txt", sentence) catch { e => fail Problem.of_io(e) }
+        let heard = heard(move said, models, lang, words, a.settings, pcm)?
+        let d = hark.compare.Diff.new(sentence, heard)
+        let verdict: str = if d.errors == 0 { "no word to fix" } else { "${d.errors} of ${d.words} words to fix" }
+        print("\n${hark.screen.show(heard)}\n\n  $verdict, ready in ${fixed(delay, 0)} ms\n\n")
+        last = .None
+        i += 1
+    }
+    print("All sentences are recorded. Now run: hark score $lang\n")
+}
+
+priv fn say(root: str, a: Args) needs { std.sys.Host, std.tasks.Tasks, hark.engine.Engine } fails { Problem } {
+    let lang = a.langs[0].clone()
+    let mic = hark.audio.microphone(a.mic)?
+    let words = hark.dictation.words(root, lang)?
+    let models = hark.dictation.load(root, lang, a.settings)?
+    defer hark.engine.Models.free(move models)
+    print("Microphone: ${mic.title}\n\n")
+    let keyboard = std.sync.Mutex.new(std.io.StdinLineReader.new(std.io.Options {}))
+    defer hang_up(move keyboard)
+    while ask(keyboard, "  Enter = start, q = quit: ") is .Some(answer) && answer != "q" {
+        let full = hark.dictation.Full.new(models, lang, words, a.settings)?
+        let Spoken { pcm, words: said, delay } = take(move full, mic, keyboard)?
+        if is_too_quiet(pcm, mic) { continue }
+        let heard = heard(move said, models, lang, words, a.settings, pcm)?
+        print("\n${hark.screen.show(heard)}\n\n  ready in ${fixed(delay, 0)} ms\n\n")
+    }
+}
+
+struct Recording {
+    pcm: Vec<f32>
+    sentence: str
+}
+
+struct Total {
+    clean: u64 = 0
+    words: u64 = 0
+    errors: u64 = 0
+    delays: Vec<f64> = []
+    busy: f64 = 0.0
+}
+
+priv fn score(root: str, a: Args) needs { std.sys.Host, hark.engine.Engine } fails { Problem } {
+    let any = false
+    for lang in a.langs {
+        let folder = "$root/recordings/$lang"
+        let names: Vec<str> = []
+        for f in std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => [] } {
+            if f.name.ends_with(".wav") { names.push(f.name[..f.name.len() - 4].clone()) }
+        }
+        names.sort()
+        if names.is_empty() { continue }
+        any = true
+        let words = hark.dictation.words(root, lang)?
+        let models = hark.dictation.load(root, lang, a.settings)?
+        defer hark.engine.Models.free(move models)
+        let takes: Vec<Recording> = []
+        let seconds = 0.0
+        for name in names {
+            let pcm = hark.audio.load("$folder/$name.wav")?
+            seconds += hark.audio.seconds(pcm.len())
+            takes.push(Recording { pcm, sentence: read_text("$folder/$name.txt")? })
+        }
+        let _ = hark.dictation.replay(hark.dictation.Full.new(models, lang, [], a.settings)?, takes[0].pcm) // warm-up
+
+        print("\n$lang: ${takes.len()} recordings, ${fixed(seconds, 0)} s of speech\n")
+        for with_list in [false, true] {
+            let list: Vec<str> = if with_list { words.clone() } else { [] }
+            let total = Total {}
+            for t in takes {
+                let full = hark.dictation.Full.new(models, lang, list, a.settings)?
+                let hark.dictation.Replay { words: said, delay, busy } = hark.dictation.replay(move full, t.pcm)
+                let heard = heard(move said, models, lang, list, a.settings, t.pcm)?
+                let d = hark.compare.Diff.new(t.sentence, heard)
+                if d.errors == 0 { total.clean += 1 }
+                total.words += d.words
+                total.errors += d.errors
+                total.delays.push(delay)
+                total.busy += busy
+                if d.errors > 0 && !list.is_empty() {
+                    print("\n  said   ${hark.screen.show(t.sentence)}\n  heard  ${hark.screen.show(heard)}\n")
+                }
+            }
+            total.delays.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+            let count = takes.len()
+            let name: str = if with_list { "with word list" } else { "without word list" }
+            let wrong = 100.0 * total.errors.to_f64() / std.num.max(total.words, 1).to_f64()
+            print(
+                "\n  $name: ${total.clean} of $count sentences need no word fixed, ${fixed(wrong, 1)}% of words wrong; ready in ${fixed(total.delays[count / 2], 0)} ms (slowest ${fixed(total.delays[count - 1], 0)} ms), ${fixed(seconds / total.busy, 0)}x real time\n",
+            )
+        }
+    }
+    if !any { fail Problem { why: "Nothing is recorded yet. Start with: hark read en" } }
+}

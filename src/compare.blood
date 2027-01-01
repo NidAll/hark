@@ -1,0 +1,55 @@
+/// How many words you would have to fix.
+namespace hark.compare
+
+@derive(Copy)
+pub struct Diff {
+    pub errors: u64
+    pub words: u64
+}
+
+/// Words added, missing or different. Capitals, punctuation and Arabic vowel marks don't count. What `said` has in
+/// (brackets) is spoken but should not be written.
+pub fn Diff.new(said: str, heard: str) -> Diff {
+    let (said, heard) = (words(without_brackets(said)), words(heard))
+    let row: Vec<u64> = [j for j in 0..heard.len() + 1]
+    for i in 0..said.len() {
+        let corner = row[0]
+        row[0] = i + 1
+        for j in 0..heard.len() {
+            let change = if said[i] == heard[j] { corner } else { corner + 1 }
+            corner = row[j + 1]
+            row[j + 1] = std.num.min(std.num.min(change, corner + 1), row[j] + 1)
+        }
+    }
+    Diff { errors: row[heard.len()], words: said.len() }
+}
+
+priv fn without_brackets(said: str) -> str {
+    let parts = said.split("(")
+    let kept: str = parts[0].clone()
+    for part in parts[1..] {
+        let close = part.find(")") catch { NotFound => { kept.push(part); continue } }
+        kept.push(part[close + 1..])
+    }
+    kept
+}
+
+priv fn is_mark(c: u32) -> bool { (c >= 0x64B && c <= 0x652) || c == 0x640 || c == 0x670 }
+
+priv fn words(text: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let word: str = ""
+    for c in text.lower().chars() {
+        if is_mark(c) { continue }
+        if c == '’' || c == '\'' {
+            word.push("'")
+        } else if std.text.is_alphanumeric(c) {
+            word.push_char(c)
+        } else {
+            found.push(std.mem.take(mut word))
+        }
+    }
+    found.push(move word)
+    let trimmed = found.map { w => w.trim_matches("'") }
+    trimmed.filter { w => !w.is_empty() }
+}

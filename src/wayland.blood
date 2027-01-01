@@ -1,0 +1,247 @@
+/// Hark as the desktop's input method: which text box is active, and writing into it. Wayland is a socket with small
+/// numbered messages, and Hark needs so few that they are all written out here.
+namespace hark.wayland
+
+/// Wayland carries at most 4096 bytes per message.
+const LONGEST: u64 = 3900
+/// `text-input-v3`: the box hides what is typed.
+const HIDDEN: u32 = 0x40
+const PASSWORD: u32 = 8
+const PIN: u32 = 9
+
+// the objects, in the order Hark makes them
+const DISPLAY: u32 = 1
+const REGISTRY: u32 = 2
+const LISTED: u32 = 3
+const MANAGER: u32 = 4
+const SEAT: u32 = 5
+const METHOD: u32 = 6
+const SETTLED: u32 = 7
+
+/// What stands just before the cursor.
+@derive(Copy, Eq, Show)
+pub enum Before {
+    /// The app does not say, or said nothing new.
+    Unknown
+    Nothing
+    Char { c: std.text.Char }
+}
+
+@derive(Copy, Eq, Show)
+pub struct TextBox {
+    /// For a password or PIN.
+    pub secret: bool = false
+    pub before: Before = .Unknown
+}
+
+@derive(Eq, Show)
+pub enum Change {
+    /// Hark is the input method now.
+    Ready
+    /// The active text box, if any. `entered`: it has just become active.
+    Box { active: Option<TextBox>, entered: bool }
+    /// The desktop ended, or another input method runs.
+    Gone { why: str }
+}
+
+/// The connection. After `Change.Ready` only the service writes to it, and only the input task reads from it.
+pub struct Desktop {
+    pub socket: std.os.Fd
+    /// How many `done` messages came: each answer says which one it follows.
+    serial: std.sync.Atomic<u32>
+}
+
+pub fn Desktop.open() -> Desktop needs { std.sys.Env, std.sys.Unix } fails { hark.Problem } {
+    let name = std.sys.Env.var("WAYLAND_DISPLAY") ?? "wayland-0"
+    let folder = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    let path: str = if name.starts_with("/") { name } else { "$folder/$name" }
+    let socket = std.sys.Unix.connect(path) catch {
+        e => fail hark.Problem { why: "No Wayland desktop: ${hark.Problem.of_io(e).why}" }
+    }
+    Desktop { socket, serial: std.sync.Atomic.new(0) }
+}
+
+pub fn Desktop.close(move d: Desktop) needs { std.sys.Fs } {
+    let Desktop { socket, serial: _ } = move d
+    std.sys.Fs.close_quiet(move socket)
+}
+
+/// Asks for the list of what the desktop offers; `Reader` goes on from there.
+pub fn Desktop.hello(d: Desktop) needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+    message(mut out, DISPLAY, 1, { mut b => b.push_u32_le(REGISTRY) })
+    message(mut out, DISPLAY, 0, { mut b => b.push_u32_le(LISTED) })
+    d.send(out)
+}
+
+/// Shows text in the box without writing it; it replaces what was shown before.
+pub fn Desktop.preview(d: Desktop, text: str) needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+    let end = text.len().to_u32()
+    message(mut out, METHOD, 1, { mut b => { put_text(mut b, text); b.push_u32_le(end); b.push_u32_le(end) } })
+    d.done(mut out)
+    d.send(out)
+}
+
+/// Writes text at the cursor, in place of the preview.
+pub fn Desktop.write(d: Desktop, text: str) needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+    for part in parts(text) {
+        message(mut out, METHOD, 0, { mut b => put_text(mut b, part) })
+        d.done(mut out)
+    }
+    d.send(out)
+}
+
+priv fn Desktop.done(d: Desktop, mut out: std.bytes.Bytes) {
+    let serial = d.serial.load(.Acquire)
+    message(mut out, METHOD, 3, { mut b => b.push_u32_le(serial) })
+}
+
+/// A lost connection is noticed by the input task, which reads from it.
+priv fn Desktop.send(d: Desktop, out: std.bytes.Bytes) needs { std.sys.Fs } {
+    std.sys.Fs.write_all(d.socket, out) catch { std.sys.IoError { .. } => {} }
+}
+
+/// One message: the object, then the size and the request's number in one word, then what `fill` adds.
+priv fn message(mut out: std.bytes.Bytes, object: u32, request: u32, fill: (mut std.bytes.Bytes) -> ()) {
+    let start = out.len()
+    out.push_u32_le(object)
+    out.push_u32_le(0)
+    fill(mut out)
+    out.put_u32_le(start + 4, ((out.len() - start).to_u32() << 16) | request)
+}
+
+/// The length with the closing zero, the text, and zeros up to a multiple of four.
+priv fn put_text(mut out: std.bytes.Bytes, text: str) {
+    out.push_u32_le(text.len().to_u32() + 1)
+    out.push_str(text)
+    out.push_byte(0)
+    while out.len() % 4 != 0 { out.push_byte(0) }
+}
+
+fn parts(text: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let from: u64 = 0
+    while from < text.len() {
+        let to = text.floor_char_boundary(std.num.min(from + LONGEST, text.len()))
+        parts.push(text[from..to].clone())
+        from = to
+    }
+    parts
+}
+
+/// Understands what the desktop sends.
+pub struct Reader {
+    priv inbox: std.bytes.Bytes
+    priv manager: Option<u32> = .None
+    priv seat: Option<u32> = .None
+    /// What the messages since the last `done` add up to.
+    priv active: Option<TextBox> = .None
+    priv entered: bool = false
+}
+
+pub fn Reader.new() -> Reader { Reader { inbox: std.bytes.Bytes.new() } }
+
+/// Reads what has arrived and returns what changed.
+pub fn Reader.read(mut r: Reader, d: Desktop) -> Vec<Change> needs { std.sys.Fs } {
+    let got = std.sys.Fs.read_some(d.socket, mut r.inbox) catch { std.sys.IoError { .. } => 0 }
+    if got == 0 { return [.Gone("The desktop is gone.")] }
+    let inbox = std.mem.replace(mut r.inbox, std.bytes.Bytes.new())
+    let changes: Vec<Change> = []
+    let at: u64 = 0
+    while inbox.len() - at >= 8 {
+        let word = std.bytes.load_u32_le(inbox, at + 4)
+        let size = (word >> 16).to_u64()
+        if size < 8 { return [.Gone("The desktop sent something that is not Wayland.")] }
+        if inbox.len() - at < size { break }
+        let object = std.bytes.load_u32_le(inbox, at)
+        if r.hear(d, object, word & 0xFFFF, inbox.view_of()[at + 8..at + size]) is .Some(change) { changes.push(change.clone()) }
+        at += size
+    }
+    r.inbox.push_bytes(inbox.view_of()[at..])
+    changes
+}
+
+priv fn Reader.hear(mut r: Reader, d: Desktop, object: u32, event: u32, body: [u8]) -> Option<Change> needs { std.sys.Fs } {
+    if object == METHOD {
+        if event == 5 { let _ = d.serial.fetch_add(1, .Release) }
+        return r.told(event, body)
+    }
+    if object == DISPLAY && event == 0 { return .Some(.Gone("The desktop is gone: ${get_text(body, 8)}")) }
+    if object == REGISTRY && event == 0 {
+        let name = std.bytes.load_u32_le(body, 0)
+        match get_text(body, 4) {
+            "zwp_input_method_manager_v2" => { r.manager = .Some(name) }
+            "wl_seat" if r.seat.is_none() => { r.seat = .Some(name) }
+            _ => {}
+        }
+    }
+    if object == SETTLED { return .Some(.Ready) }
+    if object == LISTED {
+        let (.Some(manager), .Some(seat)) = (r.manager, r.seat) else {
+            return .Some(.Gone("This desktop does not accept input methods."))
+        }
+        let out = std.bytes.Bytes.new()
+        bind(mut out, manager, "zwp_input_method_manager_v2", MANAGER)
+        bind(mut out, seat, "wl_seat", SEAT)
+        message(mut out, MANAGER, 0, { mut b => { b.push_u32_le(SEAT); b.push_u32_le(METHOD) } })
+        // answers at once when another input method has the seat
+        message(mut out, DISPLAY, 0, { mut b => b.push_u32_le(SETTLED) })
+        d.send(out)
+    }
+    .None
+}
+
+priv fn bind(mut out: std.bytes.Bytes, name: u32, interface: str, object: u32) {
+    message(mut out, REGISTRY, 0, { mut b => {
+        b.push_u32_le(name)
+        put_text(mut b, interface)
+        b.push_u32_le(1) // version
+        b.push_u32_le(object)
+    } })
+}
+
+/// An event of `zwp_input_method_v2`.
+fn Reader.told(mut r: Reader, event: u32, body: [u8]) -> Option<Change> {
+    match event {
+        0 => {
+            r.active = .Some(TextBox {})
+            r.entered = true
+        }
+        1 => { r.active = .None }
+        2 => {
+            let .Some(b) = r.active else { return .None }
+            let end = body.len()
+            let cursor = std.num.min(std.bytes.load_u32_le(body, end - 8), std.bytes.load_u32_le(body, end - 4))
+            r.active = .Some(TextBox { before: before(get_text(body, 0), cursor.to_u64()), ..b })
+        }
+        4 => {
+            let .Some(b) = r.active else { return .None }
+            let (hint, purpose) = (std.bytes.load_u32_le(body, 0), std.bytes.load_u32_le(body, 4))
+            let secret = purpose == PASSWORD || purpose == PIN || hint & HIDDEN != 0
+            r.active = .Some(TextBox { secret, ..b })
+        }
+        5 => {
+            let change: Change = .Box { active: r.active, entered: r.entered }
+            r.entered = false
+            if r.active is .Some(b) { r.active = .Some(TextBox { before: .Unknown, ..b }) } // told once
+            return .Some(move change)
+        }
+        6 => { return .Some(.Gone("Another input method is running (Fcitx, IBus or a second Hark). Only one can.")) }
+        _ => {}
+    }
+    .None
+}
+
+priv fn get_text(body: [u8], at: u64) -> str {
+    let size = std.bytes.load_u32_le(body, at).to_u64()
+    if size == 0 { "" } else { std.text.from_utf8_lossy(body[at + 4..at + 3 + size]) }
+}
+
+/// Only this one character of the app's text is kept.
+fn before(text: str, cursor: u64) -> Before {
+    if cursor > text.len() || !text.is_char_boundary(cursor) { return .Unknown }
+    if cursor == 0 { return .Nothing }
+    .Char(text.decode_char(std.text.char_start_before(text, cursor)).c)
+}

@@ -1,0 +1,333 @@
+/// One dictation: the sound while the key is held, a preview of it, and the final text. Three tasks stand ready the whole
+/// time and work on one dictation after another: one records, one runs the full pass, one the live pass.
+namespace hark.take
+
+/// People let go of the key on their last syllable: keep listening this long.
+const TAIL_NS: u64 = 150_000_000
+/// A Bluetooth headset needs a moment to switch its microphone on.
+const SILENT_NS: u64 = 5_000_000_000
+
+pub enum Heard {
+    /// The microphone is really on.
+    Listening
+    /// What it sounds like so far.
+    Preview { text: str }
+    Text { text: str }
+    Failed { why: str }
+}
+
+/// The language packs, loaded when first spoken.
+pub struct Packs {
+    root: str
+    settings: hark.dictation.Settings
+    loaded: std.sync.Mutex<Vec<Pack>>
+}
+
+linear struct Pack {
+    lang: str
+    models: hark.engine.Models
+}
+
+pub fn Packs.new(move root: str, settings: hark.dictation.Settings) -> Packs {
+    Packs { root, settings, loaded: std.sync.Mutex.new(Vec.new_linear()) }
+}
+
+pub fn Packs.close(move p: Packs) needs { hark.engine.Engine } {
+    let Packs { root: _, settings: _, loaded } = move p
+    drop_packs(std.sync.Mutex.into_inner(move loaded))
+}
+
+priv fn drop_packs(move packs: Vec<Pack>) needs { hark.engine.Engine } {
+    Vec.drain_with(move packs) { move p => {
+        let Pack { lang: _, models } = move p
+        hark.engine.Models.free(move models)
+    } }
+}
+
+extern service Malloc { fn trim(keep: std.ffi.CSize) -> i32 = "malloc_trim" }
+
+pub fn Packs.unload(p: Packs) needs { hark.engine.Engine, Malloc } {
+    drop_packs(p.loaded.with { mut packs => std.mem.replace(mut packs, Vec.new_linear()) })
+    // glibc keeps freed memory for later unless asked for it
+    let _ = Malloc.trim(std.ffi.CSize.from_u64(0))
+}
+
+/// Where the pack of this language is in `loaded`, which stays locked until a pass has begun; the pass keeps it afterwards.
+priv fn Packs.find(
+    p: Packs, mut loaded: Vec<Pack>, lang: str,
+) -> u64 needs { hark.engine.Engine } fails { hark.Problem } {
+    let at = loaded.find_index { k => k.lang == lang } ?? loaded.len()
+    if at == loaded.len() {
+        loaded.push_linear(Pack { lang: lang.clone(), models: hark.dictation.load(p.root, lang, p.settings)? })
+    }
+    at
+}
+
+priv struct State {
+    pcm: Vec<f32>
+    lang: str
+    /// When to stop recording (ns).
+    until: Option<u64>
+    /// The process that records.
+    recorder: Option<u32>
+    ended: bool
+    cancelled: bool
+    /// What the live pass said last, and at the end.
+    shown: Vec<hark.engine.Word>
+    live: Option<Vec<hark.engine.Word>>
+}
+
+pub struct Take {
+    priv number: u64
+    priv mic: hark.audio.Mic
+    priv state: std.sync.Mutex<State>
+    /// Ring when the state changed, one for each pass.
+    priv full_bell: std.sync.Channel<()>
+    priv live_bell: std.sync.Channel<()>
+}
+
+pub fn new(number: u64, move mic: hark.audio.Mic, lang: str) -> std.sync.Shared<Take> {
+    let state = State {
+        pcm: [], lang: lang.clone(), until: .None, recorder: .None, ended: false, cancelled: false, shown: [], live: .None,
+    }
+    std.sync.Shared.new(Take {
+        number, mic, state: std.sync.Mutex.new(move state)
+        full_bell: std.sync.Channel.new(1), live_bell: std.sync.Channel.new(1)
+    })
+}
+
+pub fn release(move t: std.sync.Shared<Take>) {
+    std.sync.Shared.release_with(move t) { move t => {
+        let Take { number: _, mic: _, state, full_bell, live_bell } = move t
+        let _ = std.sync.Mutex.into_inner(move state)
+        std.sync.Channel.release(move full_bell)
+        std.sync.Channel.release(move live_bell)
+    } }
+}
+
+/// A bell that already rings is enough.
+priv fn Take.ring(t: Take) {
+    let _ = t.full_bell.try_send(())
+    let _ = t.live_bell.try_send(())
+}
+
+/// Changes the language, also of what was already said.
+pub fn Take.speak(t: Take, lang: str) {
+    t.state.with { mut s => {
+        if s.until.is_none() && s.lang != lang {
+            s.lang = lang.clone()
+            s.shown.clear()
+            s.live = .None
+        }
+    } }
+    t.ring()
+}
+
+pub fn Take.stop(t: Take) needs { std.sys.Clock, std.sys.Process } {
+    let until = std.sys.Clock.now() + TAIL_NS
+    t.state.with { mut s => {
+        s.until = .Some(until)
+        if s.pcm.is_empty() { end_recorder(s) }
+    } }
+}
+
+pub fn Take.cancel(t: Take) needs { std.sys.Process } {
+    t.state.with { mut s => {
+        s.cancelled = true
+        end_recorder(s)
+    } }
+    t.ring()
+}
+
+/// Only under the lock: the number is given back before the process is buried, so it is never someone else's.
+priv fn end_recorder(s: State) needs { std.sys.Process } {
+    if s.recorder is .Some(pid) { std.sys.Process.kill(pid.to_u64(), std.sys.SIGKILL) catch { std.os.Errno { .. } => {} } }
+}
+
+/// Records until the key is up, and a moment longer.
+pub fn Take.record(t: Take, tell: Heard -> ()) needs { std.sys.Process, std.sys.Clock } {
+    t.record_all(tell) catch {
+        hark.Problem { why } => {
+            t.cancel()
+            tell(.Failed(why))
+        }
+    }
+    t.state.with { mut s => { s.ended = true } }
+    t.ring()
+}
+
+priv fn Take.record_all(t: Take, tell: Heard -> ()) needs { std.sys.Process, std.sys.Clock } fails { hark.Problem } {
+    let recorder = hark.audio.start(t.mic)?
+    let pid = recorder.pid()
+    t.state.with { mut s => {
+        s.recorder = .Some(pid)
+        if s.cancelled || s.until.is_some() { end_recorder(s) } // already over
+    } }
+    let bytes = std.bytes.Bytes.new()
+    let size = hark.audio.CHUNK * 2
+    while true {
+        let got = recorder.read_some(mut bytes) catch { std.sys.IoError { .. } => 0 }
+        if got > 0 && bytes.len() < size { continue }
+        let pcm = hark.audio.samples(bytes)
+        bytes.clear()
+        let now = std.sys.Clock.now()
+        let (first, over) = t.state.with { mut s => {
+            let first = s.pcm.is_empty() && !pcm.is_empty() && !s.cancelled
+            s.pcm.append_copy(pcm)
+            (first, s.until is .Some(until) && now >= until)
+        } }
+        if first { tell(.Listening) }
+        t.ring()
+        if got == 0 || over { break }
+    }
+    t.state.with { mut s => { s.recorder = .None } }
+    std.sys.ReadPipeChild.abort(move recorder)
+}
+
+/// What a pass gets next.
+priv enum Next {
+    Sound { pcm: Vec<f32> }
+    End
+    /// Cancelled, or spoken in another language after all.
+    Stale
+}
+
+/// Waits for sound after the first `from` samples.
+priv fn Take.next(t: Take, bell: std.sync.Channel<()>, lang: str, from: u64) -> Next {
+    while true {
+        let next: Option<Next> = t.state.with { mut s => {
+            if s.cancelled || s.lang != lang { .Some(.Stale) }
+            else if s.pcm.len() > from { .Some(.Sound(s.pcm.view_of()[from..].to_vec())) }
+            else if s.ended { .Some(.End) }
+            else { .None }
+        } }
+        if move next is .Some(n) { return n }
+        bell.recv() catch { std.sync.ChannelClosed => return .Stale }
+    }
+    .Stale
+}
+
+/// The language to recognize; `.None` when there is nothing to do any more.
+priv fn Take.language(t: Take) -> Option<str> {
+    t.state.with { mut s => if s.cancelled { .None } else { .Some(s.lang.clone()) } }
+}
+
+/// Runs the full pass and tells the final text.
+pub fn Take.recognize(
+    t: Take, packs: Packs, tell: Heard -> (),
+) needs { hark.engine.Engine, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    t.recognize_all(packs, tell) catch {
+        hark.Problem { why } => {
+            t.cancel()
+            tell(.Failed(why))
+        }
+    }
+}
+
+priv fn Take.recognize_all(
+    t: Take, packs: Packs, tell: Heard -> (),
+) needs { hark.engine.Engine, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { hark.Problem } {
+    t.wait_for_sound()?
+    while t.language() is .Some(lang) {
+        let words = hark.dictation.words(packs.root, lang)?
+        let full = packs.loaded.with { mut loaded => {
+            let at = packs.find(mut loaded, lang)?
+            hark.dictation.Full.new(loaded[at].models, lang, words, packs.settings)?
+        } }
+        let from: u64 = 0
+        let ended = false
+        while true {
+            match t.next(t.full_bell, lang, from) {
+                .Sound(pcm) => {
+                    from += pcm.len()
+                    full.push(pcm)
+                }
+                .End => {
+                    ended = true
+                    break
+                }
+                .Stale => break
+            }
+        }
+        if !ended {
+            hark.dictation.Full.drop(move full)
+            continue
+        }
+        let found = hark.dictation.Full.finish(move full)
+        // the live pass needs a moment for its last words: wait only when they are needed
+        let shown = t.state.with { mut s => s.shown.clone() }
+        if shown.any({ w => hark.dictation.missing(found, w) }) {
+            let had = found.len()
+            found = hark.dictation.fill(move found, t.live_words())
+            if found.len() > had {
+                std.sys.Stdio.eprintln("The full pass left out ${found.len() - had} of ${found.len()} words.")
+            }
+        }
+        tell(.Text(hark.dictation.text(found)))
+        return
+    }
+}
+
+priv fn Take.wait_for_sound(t: Take) needs { std.sys.Clock } fails { hark.Problem } {
+    let end = std.sys.Clock.now() + SILENT_NS
+    while t.state.with({ mut s => s.pcm.is_empty() && !s.ended && !s.cancelled }) {
+        let now = std.sys.Clock.now()
+        if now >= end { fail hark.Problem { why: "No sound came from \"${t.mic.title}\"." } }
+        let _ = t.full_bell.recv_timeout(end - now)
+    }
+}
+
+/// Waits for the end of the live pass.
+priv fn Take.live_words(t: Take) -> Vec<hark.engine.Word> {
+    while true {
+        let live: Option<Vec<hark.engine.Word>> = t.state.with { mut s => if s.cancelled { .Some([]) } else { s.live.clone() } }
+        if move live is .Some(words) { return words }
+        t.full_bell.recv() catch { std.sync.ChannelClosed => return [] }
+    }
+    []
+}
+
+/// Runs the live pass: previews, and words for what the full pass leaves out.
+pub fn Take.preview(
+    t: Take, packs: Packs, tell: Heard -> (),
+) needs { hark.engine.Engine, std.sys.Fs } {
+    while t.language() is .Some(lang) {
+        // nothing is loaded before there is sound
+        if t.next(t.live_bell, lang, 0) is .Stale { continue }
+        let words = t.live_pass(packs, lang, tell) catch { hark.Problem { .. } => .Some([]) } // the full pass says why
+        let .Some(words) = move words else { continue }
+        t.state.with { mut s => { if s.lang == lang { s.live = .Some(words.clone()) } } }
+        t.ring()
+        return
+    }
+}
+
+/// The words at the end; `.None` when the dictation went stale.
+priv fn Take.live_pass(
+    t: Take, packs: Packs, lang: str, tell: Heard -> (),
+) -> Option<Vec<hark.engine.Word>> needs { hark.engine.Engine, std.sys.Fs } fails { hark.Problem } {
+    let words = hark.dictation.words(packs.root, lang)?
+    let live = packs.loaded.with { mut loaded => {
+        let at = packs.find(mut loaded, lang)?
+        hark.dictation.Live.new(loaded[at].models, lang, words, packs.settings)?
+    } }
+    let from: u64 = 0
+    while true {
+        match t.next(t.live_bell, lang, from) {
+            .Sound(pcm) => {
+                from += pcm.len()
+                let .Some(words) = live.push(pcm) else { continue }
+                let text = hark.dictation.text(words)
+                let current = t.state.with { mut s => {
+                    if s.lang == lang { s.shown = words.clone() }
+                    s.lang == lang
+                } }
+                if current { tell(.Preview(text)) }
+            }
+            .End => return .Some(hark.dictation.Live.finish(move live))
+            .Stale => break
+        }
+    }
+    hark.dictation.Live.drop(move live)
+    .None
+}

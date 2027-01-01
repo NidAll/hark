@@ -1,0 +1,35 @@
+/// Small programs Hark asks things of.
+namespace hark.process
+
+/// What a program answers; its exit code does not matter.
+pub fn ask(program: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { hark.Problem } {
+    let command = std.sys.command(program)
+    for a in args { std.sys.arg(mut command, a) }
+    std.sys.Process.run_status(command) catch { std.sys.IoError { kind, .. } => fail trouble(program, kind) }
+}
+
+/// Gives a program some text to read and returns what it writes.
+pub fn feed(command: std.sys.Command, text: str) -> str needs { std.sys.Process } fails { hark.Problem } {
+    let name = command.program.clone()
+    try {
+        let options = std.sys.SpawnOptions { stderr: .Inherit, stdout: command.stdout.clone(), ..std.sys.SpawnOptions.piped() }
+        let child = std.sys.spawn_io(command, options)?
+        child.write_all(text) catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.IoChild.abort(move child)
+                fail std.sys.IoError { kind, path }
+            }
+        }
+        child.close_stdin()
+        let out = std.sys.IoChild.close(move child)?
+        if !(out.status is .Code(0)) { fail hark.Problem { why: "$name did not work" } }
+        out.stdout.clone()
+    } catch {
+        std.sys.IoError { kind, .. } => fail trouble(name, kind)
+        hark.Problem { why } => fail hark.Problem { why }
+    }
+}
+
+priv fn trouble(program: str, kind: std.sys.IoKind) -> hark.Problem {
+    hark.Problem.of_io(std.sys.IoError { kind, path: program.clone() })
+}

@@ -1,0 +1,161 @@
+/// Everything that arrives by itself: the desktop's messages, the keyboards, and keyboards plugged in later. One task
+/// waits for all of them, so a key is timed when it is pressed, whatever the service is busy with.
+namespace hark.input
+
+const FOLDER: str = "/dev/input"
+const DESKTOP: u64 = 0
+const NEWS: u64 = 1
+const IN_CREATE: u32 = 0x100
+const IN_ATTRIB: u32 = 0x4
+const IN_CLOEXEC: i32 = 0x80000
+
+pub shareable extern service Inotify {
+    fn init(flags: i32) -> i32 fails { std.os.Errno } = "inotify_init1"
+    fn add_watch(fd: i32, path: std.ffi.CStr, mask: u32) -> i32 fails { std.os.Errno } = "inotify_add_watch"
+}
+
+priv linear struct Keyboard {
+    name: str
+    token: u64
+    file: std.os.Fd
+    /// The start of an event that has not arrived whole.
+    rest: std.bytes.Bytes
+}
+
+/// Reads until the desktop is gone. `only`: this one file is the keyboard (for tests).
+pub fn watch(
+    desktop: hark.wayland.Desktop, only: Option<str>, events: std.sync.Channel<hark.service.Event>,
+) needs { std.sys.Fs, std.sys.Poll, std.sys.Clock, std.os.Libc, Inotify } {
+    try { watch_all(desktop, only, events)? } catch {
+        hark.Problem { why } => tell(events, .Desktop(.Gone(why)))
+        e => tell(events, .Desktop(.Gone(hark.Problem.of_io(e).why)))
+    }
+}
+
+priv fn tell(events: std.sync.Channel<hark.service.Event>, move e: hark.service.Event) { let _ = events.send(move e) }
+
+priv fn watch_all(
+    desktop: hark.wayland.Desktop, only: Option<str>, events: std.sync.Channel<hark.service.Event>,
+) needs { std.sys.Fs, std.sys.Poll, std.sys.Clock, std.os.Libc, Inotify } fails { hark.Problem, std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller) catch { std.sys.IoError { .. } => {} }
+    let readable = std.sys.Interest.of(.Readable)
+    std.sys.Poll.register_fd(mut poller, desktop.socket.borrow(), std.sys.Token { raw: DESKTOP }, readable)?
+
+    let boards: Vec<Keyboard> = Vec.new_linear()
+    defer Vec.drain_with(move boards) { move k => Keyboard.close(move k) }
+    let next: u64 = NEWS + 1
+    // a new keyboard's file appears first and becomes readable a moment later
+    let news = new_files()?
+    defer std.sys.Fs.close_quiet(move news)
+    if only is .Some(path) {
+        add(mut boards, mut next, mut poller, path, path)?
+    } else {
+        std.sys.Poll.register_fd(mut poller, news.borrow(), std.sys.Token { raw: NEWS }, readable)?
+        for entry in std.sys.Fs.list(FOLDER)? { plug(mut boards, mut next, mut poller, entry.name) }
+        if boards.len() == 0 {
+            fail hark.Problem { why: "I can't read any keyboard. Your user must be in the \"input\" group." }
+        }
+    }
+
+    desktop.hello()
+    let reader = hark.wayland.Reader.new()
+    let ready: Vec<std.sys.PollEvent> = []
+    let names = std.bytes.Bytes.new()
+    while true {
+        ready.clear()
+        let _ = std.sys.Poll.wait(mut poller, mut ready, .None)?
+        for event in ready {
+            match event.token.raw {
+                0 => {
+                    for change in reader.read(desktop) {
+                        let gone = change is .Gone(_)
+                        tell(events, .Desktop(change.clone()))
+                        if gone { return }
+                    }
+                }
+                1 => {
+                    names.clear()
+                    let _ = std.sys.Fs.read_some(news, mut names)?
+                    for name in created(names) { plug(mut boards, mut next, mut poller, name) }
+                }
+                token => {
+                    let .Some(i) = boards.find_index({ k => k.token == token }) else { continue }
+                    if !boards[i].read(events) {
+                        let gone = boards.remove(i) catch { NotFound => continue }
+                        std.sys.Poll.deregister_fd(mut poller, gone.file.borrow()) catch { std.sys.IoError { .. } => {} }
+                        Keyboard.close(move gone)
+                        // unplugged: nothing on it is held any more
+                        for key in [hark.keys.Key.Talk, hark.keys.Key.Shift, hark.keys.Key.Alt] {
+                            tell(events, .Press(hark.keys.Press { key, down: false, at: std.sys.Clock.now() }))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn Keyboard.close(move k: Keyboard) needs { std.sys.Fs } {
+    let Keyboard { name: _, token: _, file, rest: _ } = move k
+    std.sys.Fs.close_quiet(move file)
+}
+
+/// Passes on what was pressed; false when the keyboard is gone.
+priv fn Keyboard.read(
+    mut k: Keyboard, events: std.sync.Channel<hark.service.Event>,
+) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let got = std.sys.Fs.read_some(k.file, mut k.rest) catch {
+        std.sys.IoError { kind, .. } => { return kind is .WouldBlock }
+    }
+    let at: u64 = 0
+    while k.rest.len() - at >= hark.keys.EVENT {
+        if hark.keys.parse(k.rest.view_of()[at..at + hark.keys.EVENT]) is .Some((key, down)) {
+            tell(events, .Press(hark.keys.Press { key, down, at: std.sys.Clock.now() }))
+        }
+        at += hark.keys.EVENT
+    }
+    k.rest = std.bytes.Bytes.from_vec(k.rest.view_of()[at..].to_vec())
+    got > 0
+}
+
+/// Listens to a device when it is a keyboard that is readable and new.
+priv fn plug(
+    mut boards: Vec<Keyboard>, mut next: u64, mut poller: std.sys.Poller, name: str,
+) needs { std.sys.Fs, std.sys.Poll } {
+    if boards.any({ k => k.name == name }) || !hark.keys.is_keyboard(name) { return }
+    add(mut boards, mut next, mut poller, name, "$FOLDER/$name") catch { std.sys.IoError { .. } => {} }
+}
+
+priv fn add(
+    mut boards: Vec<Keyboard>, mut next: u64, mut poller: std.sys.Poller, name: str, path: str,
+) needs { std.sys.Fs, std.sys.Poll } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .ReadNonBlock)?
+    errdefer std.sys.Fs.close_quiet(move file)
+    std.sys.Poll.register_fd(mut poller, file.borrow(), std.sys.Token { raw: next }, std.sys.Interest.of(.Readable))?
+    boards.push_linear(Keyboard { name: name.clone(), token: next, file, rest: std.bytes.Bytes.new() })
+    next += 1
+}
+
+priv fn new_files() -> std.os.Fd needs { std.os.Libc, Inotify } fails { hark.Problem } {
+    try {
+        let news = std.os.from_raw(Inotify.init(IN_CLOEXEC)?)
+        errdefer std.os.close_quiet(move news)
+        let _ = Inotify.add_watch(news.borrow().raw_fd(), c"/dev/input", IN_CREATE | IN_ATTRIB)?
+        news
+    } catch {
+        std.os.Errno { code } => fail hark.Problem { why: "$FOLDER: error $code" }
+    }
+}
+
+/// The names in the kernel's news: watch, mask, cookie and length (4 bytes each), then the name filled up with zeros.
+fn created(news: [u8]) -> Vec<str> {
+    let names: Vec<str> = []
+    let at: u64 = 0
+    while at + 16 <= news.len() {
+        let size = std.bytes.load_u32_le(news, at + 12).to_u64()
+        names.push(std.text.from_utf8_lossy(news[at + 16..at + 16 + size]).trim_matches("\0"))
+        at += 16 + size
+    }
+    names
+}

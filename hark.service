@@ -9,7 +9,7 @@ StartLimitIntervalSec=60
 StartLimitBurst=5
 
 [Service]
-ExecStart=%h/AI/hark/target/release/hark run
+ExecStart=%h/AI/hark/build/hark run
 Restart=on-failure
 RestartSec=2
 

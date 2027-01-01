@@ -1,0 +1,23 @@
+namespace hark
+
+/// Something a person should read: what went wrong, in a sentence.
+@derive(Eq, Show)
+pub struct Problem { why: str }
+
+pub fn Problem.of_io(e: std.sys.IoError) -> Problem {
+    let why: str = match e.kind {
+        .NotFound => "not found"
+        .Denied | .NotPermitted => "permission denied"
+        .Other { code } => "error $code"
+        k => "could not be used"
+    }
+    Problem { why: "${e.path}: $why" }
+}
+
+/// The whole text file, or what is wrong with it.
+pub fn read_text(path: str) -> str needs { std.sys.Fs } fails { Problem } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { path, kind } => fail Problem.of_io(std.sys.IoError { path, kind })
+        std.Malformed { .. } => fail Problem { why: "$path: not text" }
+    }
+}

@@ -31,24 +31,26 @@ decides, not the distribution.
 
 - **Distribution:** any 64-bit one with glibc, such as Arch, Debian, Ubuntu, Fedora or openSUSE. Not Alpine, which uses
   musl. Tested on an Arch-based one.
-- **Processor:** x86-64 is tested. 64-bit ARM should work, not tested. No graphics card is needed.
+- **Processor:** x86-64 with AVX2 (since about 2013) is tested. 64-bit ARM should work, not tested. No graphics card is needed.
 
 Desktop support as listed by [Wayland Explorer](https://wayland.app/protocols/input-method-unstable-v2) in December 2026.
 
 ## Install
 
-Needs Rust 1.91 or newer, Git, Python 3, PipeWire (`pactl`, `parec`), `wl-copy`, `notify-send`, and a user in the `input`
+Hark is written in [Blood](https://github.com/anomalyco/blood). Needs Blood 0.0.30 with Clang 16 or newer, Rust 1.91 or
+newer for TinyASR itself, Git, Python 3, PipeWire (`pactl`, `parec`), `wl-copy`, `notify-send`, and a user in the `input`
 group, to read the key. Only one input method can run, so not together with Fcitx or IBus.
 
 ```bash
 git clone https://github.com/NidAll/hark ~/AI/hark && cd ~/AI/hark
 ./setup.py                                                # TinyASR's code and the three packs, about 95 MB to download
-cargo build --release
+cargo build --release --manifest-path engine/Cargo.toml     # TinyASR, as a library
+mkdir -p build && blood build hark.main -o build/hark
 systemctl --user enable --now ~/AI/hark/hark.service      # start now and at login; edit the path in it if yours differs
 ```
 
 The service starts with `graphical-session.target`. If your desktop doesn't start that (Sway and Hyprland may not), or you
-don't use systemd, let the desktop run `target/release/hark run` at startup instead.
+don't use systemd, let the desktop run `build/hark run` at startup instead.
 
 `systemctl --user stop hark` pauses it, `disable --now` removes it from login, `journalctl --user -u hark` shows problems.
 It uses your default microphone, or the first real one when the default is not a microphone.
@@ -61,9 +63,9 @@ only learns that one was pressed. The language packs load when you speak and lea
 ## Test your voice
 
 ```bash
-./target/release/hark read en      # or fr, ar: read the sentences aloud
-./target/release/hark score        # results for everything recorded
-./target/release/hark say en       # say anything; nothing is saved
+./build/hark read en      # or fr, ar: read the sentences aloud
+./build/hark score        # results for everything recorded
+./build/hark say en       # say anything; nothing is saved
 ```
 
 - `sentences/<language>.txt`: what you read. Replace the lines with things you really say. Words in (brackets) are

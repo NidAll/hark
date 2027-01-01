@@ -16,7 +16,7 @@ import time
 import urllib.parse
 from pathlib import Path
 
-HARK = Path(__file__).resolve().parent.parent / "target/release/hark"
+HARK = Path(__file__).resolve().parent.parent / "build/hark"
 CTRL, SHIFT, ALT, KEY_C, ESCAPE, ENTER = 97, 42, 56, 46, 1, 28
 PAGE = """<!doctype html><meta charset=utf-8><textarea id=box></textarea><input id=secret type=password><script>
 const log = x => fetch('/log?' + encodeURIComponent(x))
@@ -157,7 +157,7 @@ def main(clips, app, work):
     module = subprocess.run(["pactl", "load-module", "module-null-sink", f"sink_name={sink}"], capture_output=True, text=True, check=True).stdout.strip()
     try:
         start("niri", "-c", work / "niri.kdl")
-        sockets = lambda: [p.name for p in (work / "run").glob("wayland-*") if p.suffix != ".lock"]
+        sockets = lambda: [p.name for p in (work / "run").glob("wayland-*") if p.name.removeprefix("wayland-").isdigit()]  # niri adds a restricted one
         env["WAYLAND_DISPLAY"] = wait("niri", sockets)[0]
         os.mkfifo(work / "keyboard")
         hark = start(HARK, "run", "--mic", f"{sink}.monitor", "--keyboard", work / "keyboard", log="hark")

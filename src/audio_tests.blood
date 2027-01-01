@@ -1,0 +1,26 @@
+namespace hark.audio
+
+test "a recording survives saving" {
+    provide { std.sys.MemFs } {
+        let pcm: Vec<f32> = [0.0, 0.5, -0.5, -1.0]
+        std.sys.Fs.make_dir_all("/r")?
+        save("/r/a.wav", pcm)?
+        assert load("/r/a.wav")? == pcm
+        std.sys.Fs.write("/r/a.wav", b"RIFF")?
+        assert (try load("/r/a.wav")).is_err()
+    }
+}
+
+priv fn source(name: str, port: str, state: str) -> str {
+    "Source #1\n\tName: $name\n\tDescription: My $name\n\tPorts:\n\t\t$port: Port (type: Mic, $state)\n\tActive Port: $port\n"
+}
+
+test "only plugged in microphones count" {
+    let list = std.text.join([
+        source("speakers.monitor", "[Out] Speaker", "availability unknown"),
+        source("headset", "[In] Headset", "priority: 300, not available"),
+        source("alsa_input.platform-snd_aloop.0", "analog-input", "availability unknown"),
+        source("built-in", "[In] Mic1", "availability unknown"),
+    ], "\n")
+    assert real_microphones(list) == [Mic { id: "built-in", title: "My built-in" }]
+}

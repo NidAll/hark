@@ -1,0 +1,46 @@
+namespace hark.keys
+
+priv fn down(key: Key, ms: u64) -> Press { Press { key, down: true, at: ms * 1_000_000 } }
+priv fn up(key: Key, ms: u64) -> Press { Press { key, down: false, at: ms * 1_000_000 } }
+
+test "holding the key talks and shortcuts do not" {
+    let cases: Vec<(str, Vec<Press>, Vec<Action>)> = [
+        ("hold", [down(.Talk, 0), up(.Talk, 900)], [.Start("en"), .Stop]),
+        ("tap", [down(.Talk, 0), up(.Talk, 100)], [.Start("en"), .Cancel]),
+        ("French first", [down(.Shift, 0), down(.Talk, 50), up(.Shift, 90)], [.Start("fr")]),
+        ("Arabic after", [down(.Talk, 0), down(.Alt, 80), up(.Talk, 900)], [.Start("en"), .Language("ar"), .Stop]),
+        ("shortcut", [down(.Talk, 0), down(.Other, 500), up(.Talk, 900)], [.Start("en"), .Cancel]),
+        ("escape", [down(.Talk, 0), down(.Escape, 500), up(.Talk, 900)], [.Start("en"), .Discard]),
+        ("typing", [down(.Other, 0), up(.Other, 50)], [.Typed]),
+        ("Shift alone", [down(.Shift, 0), up(.Shift, 50)], []),
+        ("unplugged while idle", [up(.Talk, 0)], []),
+    ]
+    for (name, presses, wanted) in cases {
+        let hotkey = Hotkey.new()
+        let found: Vec<Action> = []
+        for p in presses {
+            if hotkey.press(p) is .Some(action) { found.push(action) }
+        }
+        assert "$name: $found" == "$name: $wanted"
+    }
+}
+
+priv fn event(kind: u16, code: u16, value: u32) -> Option<(Key, bool)> {
+    let e = std.bytes.Bytes.new()
+    e.push_u64_le(0)
+    e.push_u64_le(0)
+    e.push_u16_le(kind)
+    e.push_u16_le(code)
+    e.push_u32_le(value)
+    parse(e.view_of())
+}
+
+test "reads what the kernel writes" {
+    assert event(1, 97, 1) == .Some((.Talk, true))
+    assert event(1, 54, 0) == .Some((.Shift, false))
+    assert event(1, 30, 1) == .Some((.Other, true))
+    assert event(1, 97, 2) == .None // repeating
+    assert event(4, 4, 97) == .None // not a key
+    assert !has("e000000000000 0", KEY_A) // a volume knob, not a keyboard
+    assert has("200000000 40000000", RIGHT_CTRL) && has("200000000 40000000", KEY_A)
+}

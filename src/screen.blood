@@ -1,0 +1,51 @@
+/// Arabic on terminals that only write left to right.
+namespace hark.screen
+
+const WIDTH: u64 = 70
+
+/// The text, indented, in lines short enough to read aloud; Arabic lines end at the right.
+pub fn show(text: str) -> str needs { std.sys.Env, std.sys.Process } {
+    let arabic = false
+    for c in text.chars() { arabic = arabic || (c >= 0x600 && c <= 0x6FF) }
+    let kitty = std.sys.Env.var("KITTY_WINDOW_ID").is_some()
+    let shown: Vec<str> = []
+    for line in wrap(text) {
+        if !arabic {
+            shown.push("  $line")
+            continue
+        }
+        // kitty draws each Arabic word correctly but puts the words in the wrong order
+        let turned: str = if kitty { backwards(line) } else { fribidi(line) ?? line.clone() }
+        let padded: str = "  "
+        padded.push(" ".repeat(WIDTH - std.num.min(WIDTH, turned.char_count())))
+        padded.push(turned)
+        shown.push(move padded)
+    }
+    std.text.join(shown, "\n")
+}
+
+priv fn backwards(line: str) -> str {
+    let words = line.split(" ")
+    words.reverse()
+    std.text.join(words, " ")
+}
+
+priv fn wrap(text: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let line: str = ""
+    for word in text.split_whitespace() {
+        if !line.is_empty() && line.char_count() + 1 + word.char_count() > WIDTH { lines.push(std.mem.take(mut line)) }
+        if !line.is_empty() { line.push(" ") }
+        line.push(word)
+    }
+    lines.push(move line)
+    lines
+}
+
+priv fn fribidi(line: str) -> Option<str> needs { std.sys.Process } {
+    let command = std.sys.command("fribidi")
+    std.sys.arg(mut command, "--nopad")
+    std.sys.arg(mut command, "--rtl")
+    let out = hark.process.feed(command, line) catch { hark.Problem { .. } => return .None }
+    .Some(out.trim())
+}

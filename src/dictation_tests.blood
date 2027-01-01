@@ -1,0 +1,21 @@
+namespace hark.dictation
+
+/// Each word lasts 0.4 s.
+priv fn spoken(list: [(str, f32)]) -> Vec<hark.engine.Word> {
+    let words: Vec<hark.engine.Word> = []
+    for (text, start) in list { words.push(hark.engine.Word { text: text.clone(), start: start, end: start + 0.4 }) }
+    words
+}
+
+priv fn filled(live: [(str, f32)], full: [(str, f32)]) -> str { text(fill(spoken(full), spoken(live))) }
+
+test "the live pass fills what the full one left out" {
+    let dog: Vec<(str, f32)> = [("Ay", 0.0), ("dog.", 0.5), ("It", 1.1), ("ran", 1.6), ("off.", 2.1), ("Bye.", 2.7)]
+    let good: Vec<(str, f32)> = [("good", 0.0), ("enough", 1.0)]
+    assert filled(dog, [("A", 0.0), ("dog.", 0.5), ("Bye!", 2.7)]) == "A dog. It ran off. Bye!" // a sentence inside
+    assert filled(dog, [("A", 0.0), ("dog.", 0.5)]) == "A dog. It ran off. Bye." // the end
+    assert filled(dog, []) == "Ay dog. It ran off. Bye." // everything
+    assert filled(dog, dog) == "Ay dog. It ran off. Bye."
+    assert filled(good, [("Good", 0.5), ("enough.", 1.5)]) == "Good enough." // the same words, a little later
+    assert filled([], dog) == "Ay dog. It ran off. Bye."
+}

@@ -1,0 +1,18 @@
+namespace hark.engine
+
+test "reads the words the engine writes" {
+    let b = std.bytes.Bytes.new()
+    for (kind, text) in [(0u8, "Hé"), (1u8, "a")] {
+        b.push_byte(kind)
+        b.push_u32_le(1)
+        b.push_u32_le(1.5f32.to_bits())
+        b.push_u32_le(2.0f32.to_bits())
+        b.push_byte(1)
+        b.push_u32_le(text.len().to_u32())
+        b.push_str(text)
+    }
+    let said = decode(b)
+    assert said.len() == 2
+    assert said[0] is .Sure(words) && words == [Word { text: "Hé", start: 1.5, end: 2.0, joined: true }]
+    assert said[1] is .Open(words) && words.len() == 1
+}

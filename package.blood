@@ -1,0 +1,15 @@
+Package {
+    name: "hark"
+    version: "0.1.0"
+    src: "src"
+    entry: "hark.main"
+    toolchain: "0.0.30"
+    ffi: Ffi {
+        symbols: ["hark_*", "malloc_trim", "inotify_init1", "inotify_add_watch"]
+        common: Link {
+            libs: ["hark_engine"]
+            lib_dirs: ["engine/target/release"]
+            ld_flags: ["-pthread"]
+        }
+    }
+}

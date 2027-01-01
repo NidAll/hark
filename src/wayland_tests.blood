@@ -1,0 +1,16 @@
+namespace hark.wayland
+
+test "long text is cut between letters" {
+    let text = "é".repeat(3000)
+    let cut = parts(text)
+    assert cut.len() == 2
+    for p in cut { assert p.len() <= LONGEST }
+    assert std.text.join(cut, "") == text
+    assert parts("").is_empty()
+}
+
+test "finds what stands before the cursor" {
+    assert before("déjà vu", 6) == .Char(std.text.Char('à'))
+    assert before("hello", 0) == .Nothing
+    assert before("é", 1) == .Unknown // inside a letter
+}

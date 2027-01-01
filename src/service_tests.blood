@@ -1,0 +1,23 @@
+namespace hark.service
+
+test "spaces go between dictations" {
+    let cases: Vec<(hark.wayland.Before, bool, bool)> = [
+        (.Char(std.text.Char('.')), false, true),
+        (.Char(std.text.Char('é')), false, true),
+        (.Char(std.text.Char(' ')), true, false),
+        (.Char(std.text.Char('(')), true, false),
+        (.Nothing, true, false),
+        (.Unknown, true, true),
+        (.Unknown, false, false),
+    ]
+    for (before, wrote, space) in cases { assert needs_space(before, wrote) == space }
+}
+
+test "text is tidied" {
+    assert tidy("weather in Paris...") == "weather in Paris"
+    assert tidy("Done.") == "Done."
+    assert tidy("...") == ""
+    let end = ending("word ".repeat(1000).trim())
+    assert end.starts_with("…word ") && end.ends_with("word") && end.char_count() <= SHOWN
+    assert ending("short") == "short"
+}

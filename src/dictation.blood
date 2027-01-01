@@ -1,0 +1,238 @@
+/// One dictation through TinyASR, twice while the sound arrives. The full-context pass is the more accurate one, but on
+/// speech it finds hard it can leave out whole sentences. The live pass, there for the preview, fills those in; alone it
+/// would not do: at 39021c5 it can lose the first word of a sentence (issue 30).
+namespace hark.dictation
+
+pub const LANGS: [str; 3] = ["en", "fr", "ar"]
+
+/// The library reads at most this many phrases.
+const MAX_WORDS: u64 = 64
+/// The two passes put the same word at most 0.2 s apart; words that one of them left out are 0.4 s or more from any other
+/// (measured on 1,141 words of clear speech and 450 of hard speech).
+const APART: f32 = 0.3
+
+@derive(Copy)
+pub struct Settings {
+    pub threads: u64 = 4
+    pub beam: u64 = hark.engine.DEFAULT_BEAM
+}
+
+pub fn load(
+    root: str, lang: str, settings: Settings,
+) -> hark.engine.Models needs { hark.engine.Engine } fails { hark.Problem } {
+    let pack: str = match lang {
+        "en" => "en-ru-uk.tzf"
+        "fr" => "fr-de.tzf"
+        "ar" => "ar.tzf"
+        _ => fail hark.Problem { why: "no pack for $lang" }
+    }
+    let folder = "$root/runtime/models"
+    hark.engine.Models.load("$folder/$pack", "$folder/silero_vad.onnx", settings.threads) catch {
+        hark.Problem { why } => fail hark.Problem { why: "$pack: $why. Run ./setup.py first." }
+    }
+}
+
+/// The names and terms to expect in this language.
+pub fn words(root: str, lang: str) -> Vec<str> needs { std.sys.Fs } fails { hark.Problem } {
+    let words = lines("$root/words/$lang.txt")?
+    if words.len() > MAX_WORDS {
+        fail hark.Problem { why: "The word list for $lang has ${words.len()} lines; TinyASR reads $MAX_WORDS at most." }
+    }
+    words
+}
+
+/// The lines of a text file, without blanks and # comments.
+pub fn lines(path: str) -> Vec<str> needs { std.sys.Fs } fails { hark.Problem } {
+    let kept: Vec<str> = []
+    for line in hark.read_text(path)?.lines() {
+        let line = line.trim()
+        if !line.is_empty() && !line.starts_with("#") { kept.push(move line) }
+    }
+    kept
+}
+
+pub fn text(words: [hark.engine.Word]) -> str {
+    let text: str = ""
+    for word in words {
+        if !word.joined && !text.is_empty() { text.push(" ") }
+        text.push(word.text)
+    }
+    text
+}
+
+/// The full-context pass.
+pub linear struct Full {
+    priv pass: hark.engine.Pass
+    priv words: Vec<hark.engine.Word>
+}
+
+pub fn Full.new(
+    models: hark.engine.Models, lang: str, words: Vec<str>, settings: Settings,
+) -> Full needs { hark.engine.Engine } fails { hark.Problem } {
+    Full { pass: hark.engine.Pass.new(models, false, lang, words, settings.beam)?, words: [] }
+}
+
+pub fn Full.push(mut f: Full, pcm: [f32]) needs { hark.engine.Engine } {
+    f.collect(f.pass.hear(pcm))
+}
+
+pub fn Full.finish(move f: Full) -> Vec<hark.engine.Word> needs { hark.engine.Engine } {
+    f.collect(f.pass.hear([], true))
+    let Full { pass, words } = move f
+    hark.engine.Pass.free(move pass)
+    words
+}
+
+pub fn Full.drop(move f: Full) needs { hark.engine.Engine } {
+    let Full { pass, words: _ } = move f
+    hark.engine.Pass.free(move pass)
+}
+
+priv fn Full.collect(mut f: Full, move said: Vec<hark.engine.Said>) {
+    for s in move said {
+        if move s is .Sure(words) { f.words.append_move(move words) }
+    }
+}
+
+/// The streaming pass.
+pub linear struct Live {
+    priv pass: hark.engine.Pass
+    priv sure: Vec<hark.engine.Word>
+    priv shown: Vec<hark.engine.Word>
+}
+
+pub fn Live.new(
+    models: hark.engine.Models, lang: str, words: Vec<str>, settings: Settings,
+) -> Live needs { hark.engine.Engine } fails { hark.Problem } {
+    Live { pass: hark.engine.Pass.new(models, true, lang, words, settings.beam)?, sure: [], shown: [] }
+}
+
+/// The words so far, when they changed.
+pub fn Live.push(mut l: Live, pcm: [f32]) -> Option<Vec<hark.engine.Word>> needs { hark.engine.Engine } {
+    let shown = l.take(l.pass.hear(pcm))
+    if shown is .Some(words) { l.shown = words.clone() }
+    shown
+}
+
+/// Its last step can go blank on hard speech, like the full pass: words that were on screen stay.
+pub fn Live.finish(move l: Live) -> Vec<hark.engine.Word> needs { hark.engine.Engine } {
+    let _ = l.take(l.pass.hear([], true))
+    let Live { pass, sure, shown } = move l
+    hark.engine.Pass.free(move pass)
+    fill(move sure, shown)
+}
+
+pub fn Live.drop(move l: Live) needs { hark.engine.Engine } {
+    let Live { pass, sure: _, shown: _ } = move l
+    hark.engine.Pass.free(move pass)
+}
+
+/// All of a recording at once.
+pub fn Live.hear(move l: Live, pcm: [f32]) -> Vec<hark.engine.Word> needs { hark.engine.Engine } {
+    for from in chunks(pcm) { let _ = l.push(pcm[from..chunk_end(pcm, from)]) }
+    Live.finish(move l)
+}
+
+priv fn Live.take(mut l: Live, move said: Vec<hark.engine.Said>) -> Option<Vec<hark.engine.Word>> {
+    let shown: Vec<hark.engine.Word> = []
+    for s in move said {
+        match move s {
+            .Sure(words) => l.sure.append_move(move words)
+            .Open(words) => {
+                shown = l.sure.clone()
+                shown.append_move(move words)
+            }
+        }
+    }
+    if shown.is_empty() { .None } else { .Some(move shown) }
+}
+
+/// Where each chunk of a recording begins.
+fn chunks(pcm: [f32]) -> Vec<u64> {
+    [i * hark.audio.CHUNK for i in 0..(pcm.len() + hark.audio.CHUNK - 1) / hark.audio.CHUNK]
+}
+
+fn chunk_end(pcm: [f32], from: u64) -> u64 { std.num.min(from + hark.audio.CHUNK, pcm.len()) }
+
+/// The silence between two words (s); 0 when they overlap.
+priv fn apart(a: hark.engine.Word, b: hark.engine.Word) -> f32 {
+    let (after, before) = (a.start - b.end, b.start - a.end)
+    let gap = if after > before { after } else { before }
+    if gap > 0.0 { gap } else { 0.0 }
+}
+
+/// Whether the full pass left this word out: it has nothing near it.
+pub fn missing(full: [hark.engine.Word], word: hark.engine.Word) -> bool {
+    for f in full {
+        if apart(f, word) <= APART { return false }
+    }
+    true
+}
+
+priv fn letters(text: str) -> str {
+    let kept: str = ""
+    for c in text.lower().chars() {
+        if std.text.is_alphanumeric(c) { kept.push_char(c) }
+    }
+    kept
+}
+
+/// The first and last words of a gap stand close to words the full pass has: they must not be the same ones.
+priv fn is_free(full: [hark.engine.Word], word: hark.engine.Word) -> bool {
+    for f in full {
+        let gap = apart(f, word)
+        if gap <= APART && (gap <= 0.0 || letters(f.text) == letters(word.text)) { return false }
+    }
+    true
+}
+
+/// The full pass, with the live pass's words where it left some out.
+pub fn fill(move full: Vec<hark.engine.Word>, live: [hark.engine.Word]) -> Vec<hark.engine.Word> {
+    let found: Vec<hark.engine.Word> = []
+    let gap: Vec<hark.engine.Word> = []
+    let real = false // a word in the gap has nothing near it
+    for word in live {
+        if is_free(full, word) {
+            gap.push(word.clone())
+            real = real || missing(full, word)
+            continue
+        }
+        if real { found.append_move(std.mem.take(mut gap)) }
+        gap.clear()
+        real = false
+    }
+    if real { found.append_move(move gap) }
+    full.append_move(move found)
+    full.sort_by { a, b => if a.start < b.start { .Less } else if a.start > b.start { .Greater } else { .Equal } }
+    full
+}
+
+pub struct Replay {
+    pub words: Vec<hark.engine.Word>
+    /// From the end of the sound to the finished text (ms), had it arrived at the speed of speech.
+    pub delay: f64
+    /// Time spent recognizing (s).
+    pub busy: f64
+}
+
+/// Runs a recording as if it were being spoken now, without waiting: each chunk starts when it would have arrived, or
+/// when the work before it is done.
+pub fn replay(move full: Full, pcm: [f32]) -> Replay needs { hark.engine.Engine, std.sys.Clock } {
+    let (arrived, free, busy): (f64, f64, f64) = (0.0, 0.0, 0.0)
+    for from in chunks(pcm) {
+        let chunk = pcm[from..chunk_end(pcm, from)]
+        arrived += hark.audio.seconds(chunk.len())
+        let start = std.sys.Clock.now()
+        full.push(chunk)
+        let cost = since(start)
+        busy += cost
+        free = (if free > arrived { free } else { arrived }) + cost
+    }
+    let start = std.sys.Clock.now()
+    let words = Full.finish(move full)
+    let cost = since(start)
+    free = (if free > arrived { free } else { arrived }) + cost
+    Replay { words, delay: (free - arrived) * 1000.0, busy: busy + cost }
+}
+
+pub fn since(start: u64) -> f64 needs { std.sys.Clock } { (std.sys.Clock.now() - start).to_f64() / 1_000_000_000.0 }

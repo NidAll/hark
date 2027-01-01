@@ -1,0 +1,300 @@
+/// The background service: hold the key, speak, and the text is written in the active text box.
+namespace hark.service
+
+/// The language packs leave memory after this long without a dictation.
+const IDLE_NS: u64 = 300_000_000_000
+/// Letters of the preview kept on screen: about two minutes of speech, and what one Wayland message carries in Arabic.
+const SHOWN: u64 = 1900
+const LISTENING: str = "…"
+
+pub enum Event {
+    Press { press: hark.keys.Press }
+    Desktop { change: hark.wayland.Change }
+    /// From the dictation with this number.
+    Heard { number: u64, heard: hark.take.Heard }
+}
+
+/// Where the three tasks of `take.blood` get their work.
+pub struct Work {
+    record: std.sync.Channel<std.sync.Shared<hark.take.Take>>
+    full: std.sync.Channel<std.sync.Shared<hark.take.Take>>
+    live: std.sync.Channel<std.sync.Shared<hark.take.Take>>
+}
+
+priv struct Hark {
+    mic: Option<str>
+    hotkey: hark.keys.Hotkey
+    active: Option<hark.wayland.TextBox> = .None
+    /// Hark wrote the last thing in this box.
+    wrote: bool = false
+    previewing: bool = false
+    take: Option<std.sync.Shared<hark.take.Take>> = .None
+    /// It has words already.
+    said: bool = false
+    number: u64 = 0
+    /// When to unload the packs.
+    idle: Option<u64> = .None
+    notice: str = ""
+}
+
+/// Runs until the desktop is gone, and returns why that was.
+pub fn run(
+    move root: str, mic: Option<str>, keyboard: Option<str>, settings: hark.dictation.Settings,
+) -> str needs {
+    std.sys.Host, std.os.Libc, std.tasks.Tasks, hark.engine.Engine, hark.input.Inotify, hark.take.Malloc
+} fails { hark.Problem } {
+    let desktop = hark.wayland.Desktop.open()?
+    let packs = hark.take.Packs.new(move root, settings)
+    let events: std.sync.Channel<Event> = std.sync.Channel.unbounded()
+    let work = Work { record: std.sync.Channel.unbounded(), full: std.sync.Channel.unbounded(), live: std.sync.Channel.unbounded() }
+    let why = scope {
+        let input = fork { hark.input.watch(desktop, keyboard, events) }
+        let record = fork {
+            while (try work.record.recv()).ok() is .Some(t) {
+                t.with { t => t.record({ h => tell(events, t.number, h) }) }
+                hark.take.release(move t)
+            }
+        }
+        let full = fork {
+            while (try work.full.recv()).ok() is .Some(t) {
+                t.with { t => t.recognize(packs, { h => tell(events, t.number, h) }) }
+                hark.take.release(move t)
+            }
+        }
+        let live = fork {
+            while (try work.live.recv()).ok() is .Some(t) {
+                t.with { t => t.preview(packs, { h => tell(events, t.number, h) }) }
+                hark.take.release(move t)
+            }
+        }
+        let k = Hark { mic: mic.clone(), hotkey: hark.keys.Hotkey.new() }
+        let why = k.listen(desktop, packs, events, work)
+        let Hark { take, .. } = move k
+        if move take is .Some(t) {
+            t.with { t => t.cancel() }
+            hark.take.release(move t)
+        }
+        work.record.close()
+        work.full.close()
+        work.live.close()
+        std.tasks.Task.join_ok(move input)
+        std.tasks.Task.join_ok(move record)
+        std.tasks.Task.join_ok(move full)
+        std.tasks.Task.join_ok(move live)
+        why
+    }
+    let Work { record, full, live } = move work
+    std.sync.Channel.release(move events)
+    std.sync.Channel.close_drain(move record) { move t => hark.take.release(move t) }
+    std.sync.Channel.close_drain(move full) { move t => hark.take.release(move t) }
+    std.sync.Channel.close_drain(move live) { move t => hark.take.release(move t) }
+    hark.take.Packs.close(move packs)
+    hark.wayland.Desktop.close(move desktop)
+    why
+}
+
+priv fn tell(events: std.sync.Channel<Event>, number: u64, heard: hark.take.Heard) {
+    let _ = events.send(.Heard { number, heard: heard.clone() })
+}
+
+priv fn Hark.listen(
+    mut k: Hark, desktop: hark.wayland.Desktop, packs: hark.take.Packs, events: std.sync.Channel<Event>, work: Work,
+) -> str needs { std.sys.Host, hark.engine.Engine, hark.take.Malloc } {
+    while true {
+        let event = if k.idle is .Some(at) {
+            let now = std.sys.Clock.now()
+            events.recv_timeout(at - std.num.min(at, now))
+        } else {
+            (try events.recv()).map_err { move _ => std.sync.RecvTimeoutError.Closed }
+        }
+        match move event {
+            .Ok(.Press(p)) => k.press(desktop, work, p)
+            .Ok(.Desktop(.Ready)) => {
+                std.sys.Stdio.eprintln("Ready: hold Right Ctrl and speak (with Shift: French, with Alt: Arabic).")
+            }
+            .Ok(.Desktop(.Gone(why))) => return why
+            .Ok(.Desktop(.Box { active, entered })) => k.switch_to(active, entered)
+            .Ok(.Heard { number, heard }) => k.hear(desktop, number, move heard)
+            .Err(.Timeout) => {
+                k.idle = .None
+                packs.unload()
+            }
+            .Err(.Closed) => return "Hark stopped."
+        }
+    }
+    ""
+}
+
+priv fn Hark.press(mut k: Hark, desktop: hark.wayland.Desktop, work: Work, press: hark.keys.Press) needs { std.sys.Host } {
+    let .Some(action) = k.hotkey.press(press) else { return }
+    match action {
+        .Start(lang) => k.start(work, lang)
+        // later it is a slip next to Right Ctrl, and would change everything said
+        .Language(lang) => { if !k.said && k.take is .Some(t) { t.with { t => t.speak(lang) } } }
+        .Stop => k.stop()
+        // a shortcut comes before any words; a key after them is a slip, or Enter pressed early
+        .Cancel if k.said => k.stop()
+        .Cancel | .Discard => {
+            k.wrote = false
+            if std.mem.take(mut k.take) is .Some(t) {
+                t.with { t => t.cancel() }
+                hark.take.release(move t)
+                k.show(desktop, "")
+            }
+        }
+        .Typed => { k.wrote = false }
+    }
+}
+
+priv fn Hark.stop(k: Hark) needs { std.sys.Clock, std.sys.Process } {
+    if k.take is .Some(t) { t.with { t => t.stop() } }
+}
+
+priv fn Hark.start(mut k: Hark, work: Work, lang: str) needs { std.sys.Host } {
+    if k.active is .Some(b) && b.secret {
+        k.notify("Hark does not write passwords", "")
+        return
+    }
+    k.number += 1
+    k.said = false
+    k.idle = .Some(std.sys.Clock.now() + IDLE_NS)
+    let mic = hark.audio.microphone(k.mic) catch {
+        hark.Problem { why } => {
+            k.notify("Hark can't listen", why)
+            return
+        }
+    }
+    let t = hark.take.new(k.number, move mic, lang)
+    hand(work.record, t.share())
+    hand(work.full, t.share())
+    hand(work.live, t.share())
+    let last = std.mem.replace(mut k.take, .Some(move t))
+    if move last is .Some(t) { hark.take.release(move t) }
+}
+
+priv fn hand(queue: std.sync.Channel<std.sync.Shared<hark.take.Take>>, move t: std.sync.Shared<hark.take.Take>) {
+    match queue.send(move t) {
+        .Ok(_) => {}
+        .Err(.Closed(t)) | .Err(.Full(t)) => hark.take.release(move t)
+    }
+}
+
+/// Lets go of the last dictation; it still finishes and is written.
+priv fn Hark.forget(mut k: Hark) {
+    if std.mem.take(mut k.take) is .Some(t) { hark.take.release(move t) }
+}
+
+priv fn Hark.switch_to(mut k: Hark, active: Option<hark.wayland.TextBox>, entered: bool) {
+    let old: hark.wayland.Before = if k.active is .Some(b) { b.before } else { .Unknown }
+    k.active = active
+    if entered || active.is_none() {
+        k.wrote = false
+        k.previewing = false
+    } else if active is .Some(b) && b.before is .Unknown {
+        k.active = .Some(hark.wayland.TextBox { before: old, ..b }) // nothing new was said about it
+    }
+}
+
+priv fn Hark.hear(mut k: Hark, desktop: hark.wayland.Desktop, number: u64, move heard: hark.take.Heard) needs { std.sys.Host } {
+    let current = number == k.number && k.take.is_some()
+    match move heard {
+        .Listening if current && k.active.is_none() => {
+            k.notify("Listening", "No text box is active: the text will go to the clipboard.")
+        }
+        .Listening if current => k.show(desktop, LISTENING)
+        .Preview(text) if current => {
+            k.said = true
+            k.show(desktop, ending(text))
+        }
+        .Listening | .Preview(_) => {}
+        .Text(text) => {
+            k.idle = .Some(std.sys.Clock.now() + IDLE_NS)
+            if current { k.forget() }
+            k.write(desktop, tidy(text))
+        }
+        .Failed(why) => {
+            if current { k.forget() }
+            k.show(desktop, "")
+            k.notify("Hark can't listen", why)
+        }
+    }
+}
+
+priv fn Hark.show(mut k: Hark, desktop: hark.wayland.Desktop, text: str) needs { std.sys.Fs } {
+    if k.active is .Some(b) && !b.secret && (k.previewing || !text.is_empty()) {
+        desktop.preview(text)
+        k.previewing = !text.is_empty()
+    }
+}
+
+priv fn Hark.write(mut k: Hark, desktop: hark.wayland.Desktop, text: str) needs { std.sys.Host } {
+    if text.is_empty() {
+        k.show(desktop, "")
+        return
+    }
+    if k.active is .Some(b) && !b.secret {
+        let space: str = if needs_space(b.before, k.wrote) { " " } else { "" }
+        desktop.write("$space$text")
+        k.wrote = true
+        k.previewing = false
+        // Brave tells only a second later, or later still
+        if !(b.before is .Unknown) {
+            let last = text.decode_char(std.text.char_start_before(text, text.len())).c
+            k.active = .Some(hark.wayland.TextBox { before: .Char(last), ..b })
+        }
+        return
+    }
+    copy(text) catch {
+        hark.Problem { why } => {
+            k.notify("Hark could not copy the text", why)
+            return
+        }
+    }
+    k.notify("Copied to the clipboard", text)
+}
+
+/// Each notice takes the place of the one before.
+priv fn Hark.notify(mut k: Hark, title: str, body: str) needs { std.sys.Process, std.sys.Stdio } {
+    let args: Vec<str> = ["--app-name=Hark", "--print-id", "--expire-time=4000"]
+    if !k.notice.is_empty() { args.push("--replace-id=${k.notice}") }
+    args.append_move(["--", title.clone(), body.replace("&", "&amp;").replace("<", "&lt;")])
+    let out = hark.process.ask("notify-send", args) catch {
+        hark.Problem { .. } => {
+            std.sys.Stdio.eprintln(title)
+            return
+        }
+    }
+    if out.status is .Code(0) { k.notice = out.stdout.trim() } else { std.sys.Stdio.eprintln(title) }
+}
+
+/// `wl-copy` stays in the background with the text, so nothing it holds open may be waited for.
+priv fn copy(text: str) needs { std.sys.Process } fails { hark.Problem } {
+    let command = std.sys.command("wl-copy")
+    command.stdout = .Inherit
+    let _ = hark.process.feed(command, text)?
+}
+
+/// TinyASR ends with "..." when it thinks you had more to say. You let go of the key, so you hadn't.
+fn tidy(text: str) -> str {
+    let end = text.trim()
+    while end.ends_with("...") { end = end[..end.len() - 3].clone() }
+    end.trim_end()
+}
+
+fn needs_space(before: hark.wayland.Before, wrote: bool) -> bool {
+    match before {
+        .Char(c) => !std.text.is_whitespace(c) && !"([{<«“‘\"'’/\\@#-_=".contains(std.text.from_scalar(c))
+        .Nothing => false
+        .Unknown => wrote
+    }
+}
+
+/// The last words of a long preview.
+fn ending(text: str) -> str {
+    let count = text.char_count()
+    if count <= SHOWN { return text.clone() }
+    let at: u64 = 0
+    for _ in 0..count - SHOWN { at += text.decode_char(at).len }
+    let word = text.find_from(" ", at) catch { NotFound => at - 1 }
+    "$LISTENING${text[word + 1..]}"
+}

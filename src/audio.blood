@@ -1,0 +1,116 @@
+/// The microphone (through PipeWire's `parec`) and the saved recordings: 16 kHz, mono, 16 bits.
+namespace hark.audio
+
+/// Samples handed on at a time: 40 ms, the model's own step.
+pub const CHUNK: u64 = 640
+const HEADER: u64 = 44
+
+pub fn seconds(samples: u64) -> f64 { samples.to_f64() / hark.engine.SAMPLE_RATE.to_f64() }
+
+@derive(Eq, Show)
+pub struct Mic {
+    /// What PipeWire calls it.
+    pub id: str
+    /// What people call it.
+    pub title: str
+}
+
+priv fn pactl(args: Vec<str>) -> str needs { std.sys.Process } fails { hark.Problem } {
+    let all: Vec<str> = ["LC_ALL=C", "pactl"]
+    all.append_cloned(args)
+    hark.process.ask("env", all)?.stdout.clone()
+}
+
+/// The source to record from: the one asked for, else the system's default when it is a real microphone, else the first
+/// real one that is plugged in.
+pub fn microphone(asked: Option<str>) -> Mic needs { std.sys.Process } fails { hark.Problem } {
+    if asked is .Some(id) { return Mic { id: id.clone(), title: id.clone() } }
+    let real = real_microphones(pactl(["list", "sources"])?)
+    let default = pactl(["get-default-source"])?.trim()
+    for m in real {
+        if m.id == default { return m.clone() }
+    }
+    real.get_cloned(0) ?? fail hark.Problem { why: "I found no microphone." }
+}
+
+priv fn field(block: str, key: str) -> Option<str> {
+    for line in block.lines() {
+        let line = line.trim()
+        if line.starts_with(key) { return .Some(line[key.len()..].trim()) }
+    }
+    .None
+}
+
+priv fn is_unplugged(block: str, port: str) -> bool {
+    for line in block.lines() {
+        if line.trim().starts_with("$port:") && line.contains("not available") { return true }
+    }
+    false
+}
+
+/// Reads `pactl list sources`. Left out: what the speakers play, the loopback device, and unplugged sockets.
+fn real_microphones(list: str) -> Vec<Mic> {
+    let found: Vec<Mic> = []
+    for block in list.split("\nSource #") {
+        let .Some(name) = field(block, "Name:") else { continue }
+        if name.ends_with(".monitor") || name.contains("snd_aloop") { continue }
+        if field(block, "Active Port:") is .Some(port) && is_unplugged(block, port) { continue }
+        found.push(Mic { title: field(block, "Description:") ?? name.clone(), id: name })
+    }
+    found
+}
+
+/// Starts recording. End it with `std.sys.ReadPipeChild.abort`.
+pub fn start(mic: Mic) -> std.sys.ReadPipeChild needs { std.sys.Process } fails { hark.Problem } {
+    let words: Vec<str> = [
+        "parec", "--raw", "--format=s16le", "--channels=1", "--latency-msec=20",
+        "--rate=${hark.engine.SAMPLE_RATE}", "--device=${mic.id}",
+    ]
+    let argv = words.map { w => std.bytes.Bytes.from_vec(std.bytes.of_str(w)) }
+    let options = std.sys.SpawnOptions { stderr: .Null, stdin: .Null, stdout: .Inherit, ..std.sys.SpawnOptions.piped() }
+    std.sys.spawn_stdout_raw(std.sys.RawCommand { argv, cwd: "", env: .None, raw_win_args: .None }, options) catch {
+        std.sys.IoError { kind, .. } => fail hark.Problem.of_io(std.sys.IoError { kind, path: "parec" })
+    }
+}
+
+/// Sound of 16 bits as numbers from -1 to 1. An odd last byte is left out.
+pub fn samples(bytes: [u8]) -> Vec<f32> {
+    let pcm: Vec<f32> = Vec.with_capacity(bytes.len() / 2)
+    for i in 0..bytes.len() / 2 { pcm.push(std.bytes.load_i16_le(bytes, i * 2).to_f32() / 32768.0) }
+    pcm
+}
+
+/// The 44 bytes before the samples of a WAV file.
+priv fn header(data: u32) -> std.bytes.Bytes {
+    let rate = hark.engine.SAMPLE_RATE.to_u32()
+    let h = std.bytes.Bytes.with_capacity(HEADER)
+    h.push_str("RIFF")
+    h.push_u32_le(36 + data)
+    h.push_str("WAVEfmt ")
+    h.push_u32_le(16)
+    h.push_u16_le(1) // whole numbers
+    h.push_u16_le(1) // one channel
+    h.push_u32_le(rate)
+    h.push_u32_le(rate * 2)
+    h.push_u16_le(2) // bytes per sample
+    h.push_u16_le(16) // bits
+    h.push_str("data")
+    h.push_u32_le(data)
+    h
+}
+
+pub fn save(path: str, pcm: [f32]) needs { std.sys.Fs } fails { hark.Problem } {
+    let bytes = header((pcm.len() * 2).to_u32())
+    for x in pcm { bytes.push_u16_le((x * 32768.0).to_i16().to_u16()) }
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move bytes)) catch { e => fail hark.Problem.of_io(e) }
+}
+
+/// Reads a file written by `save`.
+pub fn load(path: str) -> Vec<f32> needs { std.sys.Fs } fails { hark.Problem } {
+    let bytes = std.sys.Fs.read(path) catch { e => fail hark.Problem.of_io(e) }
+    let fits = bytes.len() >= HEADER && bytes.len() < 0x8000_0000
+    if !fits || !bytes.view_of()[..HEADER].eq(header((bytes.len() - HEADER).to_u32()).view_of()) {
+        fail hark.Problem { why: "$path: not a recording made by hark" }
+    }
+    samples(bytes.view_of()[HEADER..])
+}

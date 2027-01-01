@@ -1,0 +1,20 @@
+namespace hark.compare
+
+test "counts the words to fix" {
+    let cases: Vec<(str, str, u64)> = [
+        ("Send it to Maya, please.", "send it to maya please", 0),
+        ("Send it to Maya", "Send it to my uh", 2),
+        ("Open the file", "", 3),
+        ("Open", "Open the file", 2),
+        ("L’équipe est prête", "l'équipe est prête.", 0),
+        ("ComfyUI", "Comfy UI", 2),
+        ("Maybe, (um,) we should (you know) wait", "Maybe we should wait.", 0),
+        ("Maybe (um) we should wait", "Maybe um we should wait", 1),
+        ("مُحَمَّد هنا", "محمد هنا.", 0),
+        ("أرسل الملف", "ارسل الملف", 1),
+    ]
+    for (said, heard, errors) in cases {
+        let found = Diff.new(said, heard).errors
+        assert "$said / $heard: $found" == "$said / $heard: $errors"
+    }
+}

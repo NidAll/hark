@@ -1,0 +1,9 @@
+namespace hark
+
+test "reads the command line" {
+    let a = parse(["score", "--beam", "1", "fr", "--again"])?
+    assert a.command == "score" && a.langs == ["fr"] && a.again && a.settings.beam == 1
+    assert parse(["score"])?.langs == ["en", "fr", "ar"]
+    let wrong: Vec<Vec<str>> = [[], ["read"], ["run", "en"], ["say", "de"], ["run", "--mic"], ["run", "--beam", "17"]]
+    for args in wrong { assert (try parse(args)).is_err() }
+}
